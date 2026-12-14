@@ -331,9 +331,12 @@ export function listWorkspaceBranches(
   const all = allBranches(store)
   const selected = new Set<string>()
   for (const [dispatchId, row] of store.dispatches.entries()) {
-    if (!row.topicSetId || !row.branchSessionId) continue
-    const topicSet = store.topicsets.get(row.topicSetId)
-    if (!topicSet || topicSet.workspaceKey !== workspaceKey) continue
+    if (!row.branchSessionId) continue
+    const topicSet = row.topicSetId ? store.topicsets.get(row.topicSetId) : undefined
+    const inWorkspace = topicSet
+      ? topicSet.workspaceKey === workspaceKey
+      : (row.tags ?? []).includes('ws:' + workspaceKey)
+    if (!inWorkspace) continue
     selected.add(String(row.branchSessionId))
     void dispatchId
   }

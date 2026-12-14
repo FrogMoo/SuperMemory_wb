@@ -43,6 +43,9 @@ function assertPluginShape() {
     'commands/memory-export.md',
     'commands/memory-organize.md',
     'commands/memory-tools.md',
+    'commands/memory-merge.md',
+    'commands/memory-reqs.md',
+    'commands/memory-wrap.md',
     'agents/sm-executor.md',
     'agents/sm-reviewer.md',
     'lib/daemon.js',
@@ -58,7 +61,7 @@ function assertPluginShape() {
   const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, '.codebuddy-plugin', 'plugin.json'), 'utf8'))
   assert.equal(manifest.name, 'supermemory')
   assert.equal(manifest.hooks, './hooks/hooks.json')
-  assert.equal(manifest.commands, './commands')
+  assert.equal(manifest.commands, undefined, 'plugin.json omits commands so installer places concise /memory-* under ~/.workbuddy/commands/')
   assert.ok(Array.isArray(manifest.agents) && manifest.agents.length === 2, 'plugin.json must declare 2 agents')
   assert.ok(manifest.mcpServers?.supermemory, 'plugin.json must declare inline mcpServers.supermemory')
 }
@@ -182,6 +185,7 @@ async function main() {
     SUPERMEMORY_WB_DATA_DIR: dataDir,
     SUPERMEMORY_WB_HOME: join(tmp, 'wb-home'),
     SUPERMEMORY_DAEMON_IDLE_MS: '0',
+    SUPERMEMORY_NO_OPEN_BROWSER: '1',
     CODEBUDDY_PROJECT_DIR: wsA,
     CODEBUDDY_SESSION_ID: 'wb-smoke-sess-1',
   }
@@ -210,12 +214,16 @@ async function main() {
       'memory_status',
       'memory_doctor',
       'memory_organize',
+      'memory_merge',
+      'memory_reqs',
+      'memory_wrap',
       'memory_toolize',
       'sm_cap_doc',
       'sm_cap_run',
     ]) {
       assert.ok(names.includes(expected), `missing tool in tools/list: ${expected}`)
     }
+    assert.equal(names.length, 17)
     console.log(`[2/16] MCP handshake & tools/list OK (${names.length} tools)`)
 
     // 3. Remember v1 -> v2 + history
@@ -283,6 +291,28 @@ async function main() {
     const orgRes = await mcp.callTool('memory_organize', { apply: false })
     assert.equal(orgRes.status, 'ok')
     assert.equal(orgRes.mode, 'preview')
+
+    // New parity tools: memory_merge (dry-run), memory_reqs (add/list/close), memory_wrap
+    const mergeRes = await mcp.callTool('memory_merge', { apply: false })
+    assert.ok(['planned', 'nothing-to-do'].includes(mergeRes.status))
+    assert.equal(mergeRes.mode, 'dry-run')
+    assert.match(mergeRes.reportText, /话题集合并/)
+
+    const reqAdd = await mcp.callTool('memory_reqs', { action: 'add', text: '所有发版改动必须先跑完整双端冒烟' })
+    assert.equal(reqAdd.status, 'ok')
+    assert.equal(reqAdd.createdIds.length, 1)
+    const reqList = await mcp.callTool('memory_reqs', { action: 'list' })
+    assert.ok(reqList.items.some((r) => r.id === reqAdd.createdIds[0]))
+    const reqClose = await mcp.callTool('memory_reqs', { action: 'close', id: reqAdd.createdIds[0] })
+    assert.equal(reqClose.status, 'ok')
+    assert.equal(reqClose.nextStatus, 'closed')
+
+    const wrapRes = await mcp.callTool('memory_wrap', {
+      summary: '已完成 WorkBuddy 插件与 DSH 对齐验证，所有门禁全绿。',
+      keywords: ['workbuddy', 'parity', 'verified'],
+    })
+    assert.equal(wrapRes.status, 'ok')
+    assert.match(wrapRes.summary, /对齐验证/)
     console.log('[5/16] topicsets, memory_status, memory_doctor & memory_organize(preview) OK')
 
     // 6. Scan & Export
@@ -380,7 +410,22 @@ async function main() {
     assert.match(promptCtx, /\[supermemory-相关话题\]/)
     assert.match(promptCtx, /\[supermemory-相关能力\]/)
     assert.match(promptCtx, /wb-release-check/)
-    console.log('[9/16] Hook CLI UserPromptSubmit opening recall + @topic + capability index OK')
+
+    // `/memory-ui` fast path in UserPromptSubmit returns exact live WebUI URL directly
+    const uiHookOut = runHookCli(
+      'UserPromptSubmit',
+      {
+        hook_event_name: 'UserPromptSubmit',
+        session_id: hookSessId,
+        cwd: wsA,
+        prompt: '/memory-ui',
+      },
+      env,
+      wsA,
+    )
+    const uiHookCtx = uiHookOut.hookSpecificOutput?.additionalContext || ''
+    assert.match(uiHookCtx, /http:\/\/127\.0\.0\.1:\d+\/supermemory\/\?/)
+    console.log('[9/16] Hook CLI UserPromptSubmit opening recall + @topic + capability index + /memory-ui fast-path OK')
 
     // 10. Hook CLI PostToolUse (in-request repeat recall on tool error + dedupe)
     await mcp.callTool('memory_remember', {
@@ -465,7 +510,32 @@ async function main() {
       headers: { 'x-sm-daemon-token': daemonInfo.token },
     })
     assert.equal((await mcp.callTool('memory_status', {})).memories, countBeforeReplay)
-    console.log('[11/16] Hook CLI Stop incremental JSONL maintenance & anti-leak OK')
+
+    // Auto-TopicSet creation on a fresh workspace (`wsB`) with zero pre-existing TopicSets
+    const wsBTranscript = join(tmp, 'wb-wsb-session.jsonl')
+    writeFileSync(
+      wsBTranscript,
+      JSON.stringify({
+        id: 'b1',
+        type: 'message',
+        role: 'user',
+        cwd: wsB,
+        content: [{ type: 'input_text', text: '<user_query>帮我设计支付回调幂等校验与失败重试方案</user_query>' }],
+      }) + '\n',
+      'utf8',
+    )
+    runHookCli('Stop', { hook_event_name: 'Stop', session_id: 'wb-wsb-sess-1', cwd: wsB, transcript_path: wsBTranscript }, env, wsB)
+    await fetch(`http://127.0.0.1:${daemonInfo.port}/bridge/maint/flush`, {
+      method: 'POST',
+      headers: { 'x-sm-daemon-token': daemonInfo.token },
+    })
+    const wsBStatus = await mcp.callTool('memory_status', { workspace: wsB })
+    assert.equal(wsBStatus.topicSets, 1, 'Stop maintenance on a fresh session must auto-create 1 TopicSet')
+    const wsBTopics = await mcp.callTool('memory_topicsets', { action: 'list', workspace: wsB })
+    assert.equal(wsBTopics.items.length, 1)
+    assert.match(wsBTopics.items[0].title, /支付回调幂等校验/)
+
+    console.log('[11/16] Hook CLI Stop incremental JSONL maintenance, anti-leak & auto-TopicSet OK')
 
     // 12. Hook CLI SubagentStop archiving into dispatches & episodes + idempotency
     const agentTranscript = join(tmp, 'agent-sub-1.jsonl')
@@ -594,11 +664,68 @@ async function main() {
     assert.equal(stateResp.status, 200)
     const stateJson = await stateResp.json()
     assert.equal(stateJson.ok, true)
+    assert.equal(stateJson.hostMode, 'workbuddy', 'standalone WorkBuddy WebUI must expose hostMode=workbuddy so hubs tab is hidden')
     assert.ok(stateJson.memories.length >= 2)
     assert.ok(stateJson.topicsets.length >= 1)
     assert.ok(stateJson.toolMemory.length >= 1, 'WebUI state must expose registered WorkBuddy capabilities')
     assert.ok(stateJson.dispatches.length >= 1, 'WebUI state must expose archived subagent dispatches')
     assert.ok(stateJson.episodes.length >= 1, 'WebUI state must expose archived subagent episodes')
+    assert.ok(Array.isArray(stateJson.hubBranches) && stateJson.hubBranches.length >= 1, 'WebUI state must expose hubBranches for 分支会话 tab')
+
+    // Branch detail (dispatch history + episodes) & full JSONL transcript via WebUI API
+    const branchId = stateJson.hubBranches[0].branchSessionId
+    const branchDetailResp = await fetch(`http://127.0.0.1:${uiRes.port}/supermemory/api/branch/detail`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-sm-key': token },
+      body: JSON.stringify({ ws: wsA, branchSessionId: branchId }),
+    })
+    assert.equal(branchDetailResp.status, 200)
+    const branchDetailJson = await branchDetailResp.json()
+    assert.equal(branchDetailJson.ok, true)
+    assert.equal(branchDetailJson.dispatches.length, 1)
+    assert.equal(branchDetailJson.episodes.length, 1)
+    assert.equal(branchDetailJson.hasTranscript, true)
+
+    const branchTransResp = await fetch(`http://127.0.0.1:${uiRes.port}/supermemory/api/branch/transcript`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-sm-key': token },
+      body: JSON.stringify({ ws: wsA, branchSessionId: branchId }),
+    })
+    assert.equal(branchTransResp.status, 200)
+    const branchTransJson = await branchTransResp.json()
+    assert.equal(branchTransJson.ok, true)
+    assert.equal(branchTransJson.source, 'jsonl')
+    assert.ok(branchTransJson.messages.some((m) => m.role === 'user' && m.text.includes('静态资源清单')))
+
+    // Branch update via WebUI API (rename branch title)
+    const branchUpd = await fetch(`http://127.0.0.1:${uiRes.port}/supermemory/api/branch/update`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-sm-key': token },
+      body: JSON.stringify({ ws: wsA, branchSessionId: branchId, title: '核查构建产物清单（已重命名）' }),
+    })
+    assert.equal(branchUpd.status, 200)
+    const branchUpdJson = await branchUpd.json()
+    assert.equal(branchUpdJson.ok, true)
+
+    // Settings read/write via WebUI API (WorkBuddy Settings tab)
+    const setGetResp = await fetch(`http://127.0.0.1:${uiRes.port}/supermemory/api/settings/get`, {
+      headers: { 'x-sm-key': token },
+    })
+    assert.equal(setGetResp.status, 200)
+    const setGetJson = await setGetResp.json()
+    assert.equal(setGetJson.ok, true)
+    assert.equal(setGetJson.settings.guard.hubReadonly, false)
+
+    const setUpdResp = await fetch(`http://127.0.0.1:${uiRes.port}/supermemory/api/settings/update`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-sm-key': token },
+      body: JSON.stringify({ recall: { maxItems: 6 } }),
+    })
+    assert.equal(setUpdResp.status, 200)
+    const setUpdJson = await setUpdResp.json()
+    assert.equal(setUpdJson.ok, true)
+    assert.equal(setUpdJson.settings.recall.maxItems, 6)
+    assert.equal(setUpdJson.restartRequired, false)
 
     // Toggle capability status via WebUI API without DSH ctx
     const capId = stateJson.toolMemory[0].id

@@ -7,7 +7,7 @@
  * assets from `src/web/` into `dist/workbuddy-plugin/web/`, syncs the version
  * from `package.json`, and asserts the final plugin tree is complete.
  */
-import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -22,6 +22,10 @@ const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
 const version = String(pkg.version || '1.8.0')
 
 mkdirSync(OUT_DIR, { recursive: true })
+const outCommandsDir = join(OUT_DIR, 'commands')
+if (existsSync(outCommandsDir)) {
+  rmSync(outCommandsDir, { recursive: true, force: true })
+}
 cpSync(TEMPLATE_DIR, OUT_DIR, { recursive: true, force: true })
 
 // Sync version in `.codebuddy-plugin/plugin.json` with package.json
@@ -52,6 +56,9 @@ const requiredFiles = [
   'commands/memory-export.md',
   'commands/memory-organize.md',
   'commands/memory-tools.md',
+  'commands/memory-merge.md',
+  'commands/memory-reqs.md',
+  'commands/memory-wrap.md',
   'agents/sm-executor.md',
   'agents/sm-reviewer.md',
   'lib/daemon.js',

@@ -22,6 +22,7 @@ import {
 } from '../../capability.ts'
 import { charCount, clipAtBoundary } from '../../clip.ts'
 import { extractFacts } from '../../extract.ts'
+import { listWorkspaceBranches, renderHubBranchesCard } from '../../hub-branches.ts'
 import { injectionTitle } from '../../injection-titles.ts'
 import {
   buildRetrievalQuery,
@@ -44,10 +45,11 @@ import {
 import { createMemoryVersioned } from '../../memory-versions.ts'
 import { renderRecallCard } from '../../recall.ts'
 import { extractRequirements, rememberRequirements } from '../../requirements.ts'
-import { deriveTitle, mergeTags } from '../../retrieval.ts'
+import { deriveTitle, mergeTags, tagsOfBody } from '../../retrieval.ts'
 import { allocateSharedBudget, planRecall } from '../../retrieval-plan.ts'
 import { estimateTokens } from '../../retrieval-vocab.ts'
 import { newId, workspaceKeyOf, type Store } from '../../store.ts'
+import { autoTopicSetTitle, matchTopicSetForTask } from '../../topicset-match.ts'
 import {
   TOPIC_PLAN_LIMITS,
   autoTopicCandidateItems,
@@ -56,8 +58,11 @@ import {
   type TopicSetLike,
 } from '../../topicset-plan.ts'
 import { resolveTopicTurnOnce } from '../../topicset-turn.ts'
-import { getRouting, listTopicSets } from '../../topicsets.ts'
+import { addMember, createTopicSet, getRouting, listTopicSets, setRouting, touchTopicSet } from '../../topicsets.ts'
+import { recordTurnSequences, type ToolizeConfig } from '../../toolize.ts'
+import { getWebui } from '../../webui.ts'
 import { normalizeWorkbuddyCwd, type WorkbuddyConfig } from './config.ts'
+import { openUrlInBrowser } from './open-browser.ts'
 import { extractWorkbuddyUserText, readWorkbuddyTranscriptIncremental } from './transcript.ts'
 
 export interface WorkbuddyHookPayload {
@@ -124,6 +129,20 @@ const SESSION_PROMPT_TEXT = [
 ].join('\n')
 
 const BUFFER_CAP = 50
+const TURN_TOOL_CAP = 30
+const WORKBUDDY_TOOLIZE_CONFIG: ToolizeConfig = {
+  enabled: true,
+  threshold: 3,
+  cooldownMs: 0,
+  maxActive: 8,
+  minSteps: 2,
+  minDistinctTools: 1,
+  nearMissHint: false,
+  recycleIdleDays: 30,
+  autoSkill: true,
+  skillMinSessions: 2,
+  skillRecencyDays: 30,
+}
 
 function clipQueryHint(userText: string): string {
   const clean = String(userText ?? '').replace(/\s+/g, ' ').trim()
@@ -154,6 +173,17 @@ function serializeToolOutput(raw: unknown): string {
   }
 }
 
+const TRIVIAL_TOPIC_RE = /^(?:你好|您好|哈喽|嗨|hi|hello|hey|ok|okay|好的|好|行|嗯|嗯嗯|收到|谢谢|感谢|thanks|thank you|继续|开始|测试|test|yes|no|1|\d+)[！!。.?？,，\s]*$/i
+
+function isSubstantiveTopicSeed(text: string): boolean {
+  const clean = String(text ?? '').replace(/\s+/g, ' ').trim()
+  if (clean.length < 6) return false
+  if (clean.startsWith('/') || clean.includes('<!-- supermemory:')) return false
+  if (TRIVIAL_TOPIC_RE.test(clean)) return false
+  const title = autoTopicSetTitle(clean)
+  return Boolean(title && title !== '未命名任务' && charCount(title) >= 4)
+}
+
 function isSupermemorySelfTool(toolName: string): boolean {
   return /^(?:mcp__[^_]+__)?(?:memory_|sm_cap_)/i.test(toolName)
 }
@@ -169,6 +199,8 @@ export function createWorkbuddyHookEngine(
   const promptBuffers = new Map<string, Array<{ seq: number; text: string }>>()
   const promptSeq = new Map<string, number>()
   const cursors = new Map<string, number>()
+  const turnToolLogs = new Map<string, Array<{ tool: string; args: Record<string, unknown>; ok: boolean }>>()
+  const latestTurnPrompt = new Map<string, string>()
   const collectionPolicy = collectionWritePolicy(config.recall.profile)
 
   // Seed durable maintenance cursors from hotcache so daemon restarts never replay.
@@ -186,6 +218,93 @@ export function createWorkbuddyHookEngine(
     const waiting = idleResolvers
     idleResolvers = []
     for (const fn of waiting) fn()
+  }
+
+  async function ensureSessionTopicSet(
+    sessionId: string,
+    workspaceKey: string,
+    seedText: string,
+    opts: {
+      summary?: string
+      memberId?: string
+      memberKind?: 'root' | 'fork'
+      memberTitle?: string
+      model?: string
+      bindRouting?: boolean
+      forceAllow?: boolean
+    } = {},
+  ): Promise<string | undefined> {
+    if (!config.route.enabled) return undefined
+    const memberId = opts.memberId || sessionId
+    const memberKind = opts.memberKind ?? 'root'
+
+    // 1. Respect an already-active TopicSet in the same workspace.
+    const routing = getRouting(store, sessionId)
+    if (routing?.activeTopicSetId) {
+      const existing = store.topicsets.get(routing.activeTopicSetId)
+      if (existing && existing.status === 'active' && existing.workspaceKey === workspaceKey) {
+        if (memberId) {
+          await addMember(store, routing.activeTopicSetId, {
+            sessionId: memberId,
+            kind: memberKind,
+            ...(opts.memberTitle ? { title: opts.memberTitle } : {}),
+            ...(opts.model ? { model: opts.model } : {}),
+          })
+        }
+        await touchTopicSet(store, routing.activeTopicSetId)
+        return routing.activeTopicSetId
+      }
+    }
+
+    const cleanSeed = String(seedText ?? '').trim()
+    if (!cleanSeed) return undefined
+    if (!opts.forceAllow && !isSubstantiveTopicSeed(cleanSeed)) return undefined
+
+    // 2. Reuse a high-similarity active TopicSet in the same workspace (R23 / D1–D7).
+    const match = matchTopicSetForTask(store, {
+      task: cleanSeed,
+      workspaceKey,
+      mode: config.route.planProfile,
+    })
+    if (match.tier === 'high' && match.topicSetId) {
+      if (memberId) {
+        await addMember(store, match.topicSetId, {
+          sessionId: memberId,
+          kind: memberKind,
+          ...(opts.memberTitle ? { title: opts.memberTitle } : {}),
+          ...(opts.model ? { model: opts.model } : {}),
+        })
+      }
+      await touchTopicSet(store, match.topicSetId)
+      if (opts.bindRouting !== false && sessionId) {
+        await setRouting(store, sessionId, { activeTopicSetId: match.topicSetId, driftCount: 0 })
+      }
+      return match.topicSetId
+    }
+
+    // 3. Auto-create a new TopicSet for this conversation/subagent task.
+    const title = autoTopicSetTitle(cleanSeed)
+    const keywords = tagsOfBody(cleanSeed).slice(0, 8)
+    const summary = opts.summary || clipAtBoundary(cleanSeed.replace(/\s+/g, ' ').trim(), 160)
+    const topicSetId = await createTopicSet(store, {
+      workspaceKey,
+      title,
+      summary,
+      keywords,
+    })
+    if (memberId) {
+      await addMember(store, topicSetId, {
+        sessionId: memberId,
+        kind: memberKind,
+        title: opts.memberTitle || title,
+        ...(opts.model ? { model: opts.model } : {}),
+      })
+    }
+    if (opts.bindRouting !== false && sessionId) {
+      await setRouting(store, sessionId, { activeTopicSetId: topicSetId, driftCount: 0 })
+    }
+    logger.info(`supermemory: workbuddy auto-created topic set ${topicSetId} (${title})`)
+    return topicSetId
   }
 
   async function processSubagentArchive(job: MaintenanceJob): Promise<void> {
@@ -209,9 +328,16 @@ export function createWorkbuddyHookEngine(
     const result = String(job.lastAssistantMessage ?? '').trim().slice(0, 8000)
     const summary = result ? (clipAtBoundary(result, 360) || result.slice(0, 360)) : ''
     const now = Date.now()
-    const routing = getRouting(store, job.sessionId)
-    const topicSetId = routing?.activeTopicSetId
     const agentType = job.agentType?.trim() || 'general-purpose'
+    const topicSetId = await ensureSessionTopicSet(job.sessionId, workspaceKey, task, {
+      summary: summary || title,
+      memberId: agentId,
+      memberKind: 'fork',
+      memberTitle: title,
+      ...(job.model ? { model: job.model } : {}),
+      bindRouting: true,
+      forceAllow: true,
+    })
 
     const dispatchId = newId('dsp')
     await store.dispatches.put(dispatchId, {
@@ -227,6 +353,7 @@ export function createWorkbuddyHookEngine(
       tags: ['workbuddy-subagent', agentType, `ws:${workspaceKey}`],
       capability: agentType === 'sm-reviewer' ? 'read' : 'full',
       ...(job.model ? { model: job.model } : {}),
+      ...(job.agentTranscriptPath ? { transcriptPath: job.agentTranscriptPath } : {}),
       handoff: summary,
       createdAt: now,
       updatedAt: now,
@@ -291,6 +418,44 @@ export function createWorkbuddyHookEngine(
 
     const workspaceKey = workspaceKeyOf(effectiveCwd)
     const now = Date.now()
+
+    // Ensure this WorkBuddy conversation is grouped into a TopicSet (reuse active
+    // routing or high-similarity TopicSet in the same workspace, otherwise create).
+    const topicSeed = messages.find((m) => isSubstantiveTopicSeed(m.text))
+    let resolvedTopicSetId = getRouting(store, sessionId)?.activeTopicSetId
+    if (topicSeed) {
+      resolvedTopicSetId = await ensureSessionTopicSet(sessionId, workspaceKey, topicSeed.text, {
+        memberId: sessionId,
+        memberKind: 'root',
+        bindRouting: true,
+      }) ?? resolvedTopicSetId
+    }
+
+    // Record turn tool sequence for R50 task-signal detection & auto-proposals.
+    const toolTrace = turnToolLogs.get(sessionId)
+    turnToolLogs.delete(sessionId)
+    if (toolTrace && toolTrace.length >= 2) {
+      const taskText = topicSeed?.text || latestTurnPrompt.get(sessionId) || messages[0]?.text || ''
+      if (taskText) {
+        await recordTurnSequences(
+          undefined,
+          store,
+          workspaceKey,
+          toolTrace.map((t) => t.tool),
+          toolTrace.map((t) => t.args),
+          WORKBUDDY_TOOLIZE_CONFIG,
+          logger,
+          undefined,
+          {
+            sessionId,
+            task: taskText,
+            ...(resolvedTopicSetId ? { topicSetId: resolvedTopicSetId } : {}),
+            now,
+            successes: toolTrace.map((t) => t.ok),
+          },
+        )
+      }
+    }
 
     for (const msg of messages) {
       // 1. Conservative rule-based fact extraction (deduped against existing workspace memories)
@@ -395,12 +560,39 @@ export function createWorkbuddyHookEngine(
   async function handleUserPromptSubmit(payload: WorkbuddyHookPayload): Promise<WorkbuddyHookOutput> {
     const sessionId = String(payload.session_id ?? 'wb-default').trim() || 'wb-default'
     const cwd = rememberSessionCwd(sessionId, payload.cwd)
-    const userText = extractWorkbuddyUserText(String(payload.prompt ?? '')).slice(0, 2000)
+    const rawPrompt = String(payload.prompt ?? '')
+    const userText = extractWorkbuddyUserText(rawPrompt).slice(0, 2000)
     if (!userText || !cwd) return {}
+
+    // Fast path for `/memory-ui`: open the system default browser directly from
+    // the live daemon before the LLM even starts, eliminating AI latency and
+    // preventing LLM URL/token copy errors.
+    const isUiShortcut =
+      /^\/(?:[a-z0-9_-]+:)*memory-ui(?:\s|$)/i.test(userText)
+      || rawPrompt.includes('<!-- supermemory:open-ui -->')
+    if (isUiShortcut) {
+      const webui = getWebui()
+      if (webui?.enabled) {
+        const url = webui.url(sessionId, workspaceKeyOf(cwd))
+        const launch = openUrlInBrowser(url)
+        return {
+          hookSpecificOutput: {
+            hookEventName: 'UserPromptSubmit',
+            additionalContext: [
+              `SuperMemory 本地管理台已${launch.opened ? '在系统默认浏览器自动打开' : '就绪'}（端口 ${webui.port}）。`,
+              `准确 URL（请原样复制，禁止改写任何字符）：${url}`,
+              '请直接用一句话回复“已打开 SuperMemory 管理面板”并原样附上上面的 URL，无需再调用 memory_ui 或其他工具。',
+            ].join('\n'),
+          },
+        }
+      }
+    }
 
     const workspaceKey = workspaceKeyOf(cwd)
     const turn = (sessionTurns.get(sessionId) ?? 0) + 1
     sessionTurns.set(sessionId, turn)
+    turnToolLogs.set(sessionId, [])
+    latestTurnPrompt.set(sessionId, userText)
 
     // Buffer prompt for maintenance fallback in case transcript_path is absent.
     const nextSeq = (promptSeq.get(sessionId) ?? 0) + 1
@@ -532,18 +724,25 @@ export function createWorkbuddyHookEngine(
     const memoryFull = plan.items.length > 0
       ? renderRecallCard(plan.items, config.recall.injectStyle, topicSets)
       : ''
+    const wsBranches = listWorkspaceBranches(store, workspaceKey, 6)
+    const branchFull = wsBranches.length > 0
+      ? renderHubBranchesCard(wsBranches, { maxItems: 5 })
+      : ''
     const memoryDemand = memoryFull ? Math.max(160, charCount(memoryFull) + 96) : 0
     const capDemand = capabilityFull ? Math.max(160, charCount(capabilityFull)) : 0
+    const branchDemand = branchFull ? Math.min(600, Math.max(140, charCount(branchFull))) : 0
 
     const budgets = allocateSharedBudget(config.recall.maxChars, [
       { key: 'memory', demand: memoryDemand, relevance: plan.items[0] ? relevance01(plan.items[0].score) : 0 },
       { key: 'capability', demand: capDemand, relevance: Math.max(0.2, capabilityRelevance) },
       { key: 'topic', demand: topicDemand, relevance: topicRelevance },
+      { key: 'branch', demand: branchDemand, relevance: 0.2 },
     ])
 
     const memBudget = budgets.get('memory') ?? 0
     const capBudget = budgets.get('capability') ?? 0
     const topicBudget = budgets.get('topic') ?? 0
+    const branchBudget = budgets.get('branch') ?? 0
 
     let topicCardText = ''
     if (topicPlan && topicCardAllowed && topicBudget > 0) {
@@ -572,11 +771,15 @@ export function createWorkbuddyHookEngine(
       }).text
     }
 
+    const branchCardText = branchFull && branchBudget >= 140
+      ? clipAtBoundary(branchFull, branchBudget)
+      : ''
+
     if (memoryCardText) {
       commitCard(state, 0, plan.items, memoryCardText.length)
     }
 
-    const blocks = [topicCardText, memoryCardText, capabilityCardText].filter(Boolean)
+    const blocks = [topicCardText, memoryCardText, branchCardText, capabilityCardText].filter(Boolean)
     if (blocks.length === 0) return {}
 
     return {
@@ -588,7 +791,6 @@ export function createWorkbuddyHookEngine(
   }
 
   async function handlePostToolUse(payload: WorkbuddyHookPayload): Promise<WorkbuddyHookOutput> {
-    if (!config.recall.repeat.enabled) return {}
     const sessionId = String(payload.session_id ?? 'wb-default').trim() || 'wb-default'
     const cwd = rememberSessionCwd(sessionId, payload.cwd)
     if (!cwd) return {}
@@ -596,15 +798,27 @@ export function createWorkbuddyHookEngine(
     const toolName = String(payload.tool_name ?? '').trim()
     if (!toolName || isSupermemorySelfTool(toolName)) return {}
 
-    const state = tracker.get(sessionId)
-    if (!state) return {}
-
-    const workspaceKey = workspaceKeyOf(cwd)
     const rawOut = payload.tool_response ?? payload.tool_output ?? payload.tool_result
     const outText = serializeToolOutput(rawOut)
     const isErr = Boolean((rawOut as { isError?: unknown; error?: unknown } | null)?.isError)
       || Boolean((rawOut as { error?: unknown } | null)?.error)
       || looksLikeError(outText)
+
+    const toolInput = payload.tool_input && typeof payload.tool_input === 'object' && !Array.isArray(payload.tool_input)
+      ? (payload.tool_input as Record<string, unknown>)
+      : {}
+    const trace = turnToolLogs.get(sessionId) ?? []
+    if (trace.length < TURN_TOOL_CAP) {
+      trace.push({ tool: toolName, args: toolInput, ok: !isErr })
+      turnToolLogs.set(sessionId, trace)
+    }
+
+    if (!config.recall.repeat.enabled) return {}
+
+    const state = tracker.get(sessionId)
+    if (!state) return {}
+
+    const workspaceKey = workspaceKeyOf(cwd)
 
     const wsMemories: Array<[string, import('../../schema.ts').Memory]> = []
     for (const entry of store.memories.entries()) {

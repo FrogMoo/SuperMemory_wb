@@ -318,6 +318,8 @@ export async function buildSchemas() {
     // 轮次令牌 + 任务性质 + 能力档位（src/branch-meta.ts 推导）。
     // 带默认值：R30 之前的派发记录读作 ''/[]，存储域保持 v1 兼容（同 D/E 的可选字段）。
     title: z.string().default(''),
+    /** 可选：WorkBuddy 子代理会话原文 JSONL 路径（管理台「查看会话原文」直读）。 */
+    transcriptPath: z.string().optional(),
     tags: z.array(z.string()).default([]),
     // R33 需求⑦: 派发时授予分支的能力档位（read/read-write/full/minimal）。
     // relay 卡片要显示「能力档位」，但标签里只有一个无法区分的快照；独立字段让

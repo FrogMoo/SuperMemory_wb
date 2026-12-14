@@ -218,8 +218,8 @@ pnpm install:workbuddy        # 自动备份配置、停止旧 Daemon 并安装�
 ```
 
 安装完成后，**完全退出并重启 WorkBuddy 桌面端**，新建一个对话即可生效：
-- 输入 `/memory-status` 查看状态与记忆统计；
-- 输入 `/memory-ui` 获取带访问令牌的本地 Web 管理台链接；
+- 输入 `/memory-ui` 自动在浏览器打开 SuperMemory 本地 Web 管理台（支持话题集、分支会话详情与 `.jsonl` 原文、记忆、固化能力、设置等）；
+- 输入 `/memory-status` 查看状态与记忆统计（全部 10 条快捷指令：`/memory-ui` · `/memory-status` · `/memory-switch` · `/memory-doctor` · `/memory-merge` · `/memory-organize` · `/memory-reqs` · `/memory-wrap` · `/memory-export` · `/memory-tools`，安装于 `~/.workbuddy/commands/`）；
 - 每轮对话自动触发 `UserPromptSubmit` 首轮召回与 `PostToolUse` 过程内再召回，`Stop` 后台增量抽取事实与需求。
 
 ### 可选配置（`~/.workbuddy/supermemory/config.json`）

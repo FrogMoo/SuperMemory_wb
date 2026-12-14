@@ -18,17 +18,20 @@ import {
 import { filemapEntries } from '../../filemap.ts'
 import { collectionWritePolicy } from '../../memory-collections.ts'
 import { applyMemoryOrganize, previewMemoryOrganize, renderMemoryOrganizeReport } from '../../memory-organize.ts'
-import { openRequirements } from '../../requirements.ts'
+import { openRequirements, rememberRequirements } from '../../requirements.ts'
 import { createRerankCache, type RerankCache } from '../../retrieval-plan.ts'
+import { normalizeTags } from '../../retrieval.ts'
 import { workspaceKeyOf, type Store } from '../../store.ts'
 import type { ToolExec, ToolsConfig, ToolsDeps } from '../../tools.ts'
 import { executeExport, executeScan, executeToolize, executeUi } from '../../tools/capability-handlers.ts'
 import { executeHistory, executeRecall, executeRemember } from '../../tools/memory-handlers.ts'
 import { executeNewTopicset, executeTopicsets } from '../../tools/topicset-handlers.ts'
 import { diagnoseTopicSets, renderTopicSetDoctorText } from '../../topicset-doctor.ts'
-import { getRouting, listTopicSets } from '../../topicsets.ts'
+import { mergeTopicSets, renderMergeReport } from '../../topicset-merge.ts'
+import { getRouting, getTopicSet, listTopicSets, updateTopicSetSummary } from '../../topicsets.ts'
 import { getWebui } from '../../webui.ts'
 import { normalizeWorkbuddyCwd, type WorkbuddyConfig } from './config.ts'
+import { openUrlInBrowser } from './open-browser.ts'
 
 export interface WorkbuddyToolCallContext {
   cwd?: string
@@ -145,10 +148,11 @@ export const WORKBUDDY_TOOL_DEFINITIONS: readonly WorkbuddyToolDefinition[] = [
   },
   {
     name: 'memory_ui',
-    description: '获取 SuperMemory 本地 Web 可视化管理台链接（带访问令牌，可在浏览器中管理记忆、集合、版本历史与话题集）。',
+    description: '打开并获取 SuperMemory 本地 Web 可视化管理台（默认自动在系统浏览器打开，并返回带访问令牌的完整链接）。',
     inputSchema: {
       type: 'object',
       properties: {
+        open: { type: 'boolean', description: '是否自动在系统默认浏览器打开（默认 true）' },
         workspace: { type: 'string', description: '可选：工作区绝对路径' },
       },
     },
@@ -182,6 +186,46 @@ export const WORKBUDDY_TOOL_DEFINITIONS: readonly WorkbuddyToolDefinition[] = [
         apply: { type: 'boolean', description: '是否真实执行整理（默认 false 仅预演）' },
         workspace: { type: 'string', description: '可选：工作区绝对路径' },
       },
+    },
+  },
+  {
+    name: 'memory_merge',
+    description: '话题集合并治理（R23）：按标题相似度聚类碎片话题集并归档空集。默认仅只读预演（apply=false），传入 apply=true 才落库；可选 rename 修改合并后主集标题。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        apply: { type: 'boolean', description: '是否真实执行合并并写库（默认 false 仅预演）' },
+        rename: { type: 'string', description: '可选：仅修改「已有主集」簇的目标标题' },
+        workspace: { type: 'string', description: '可选：工作区绝对路径' },
+      },
+    },
+  },
+  {
+    name: 'memory_reqs',
+    description: '查看或管理当前工作区的长期约束与待办需求：列出未完成/全部需求（list）、新增需求（add）或标记完成/重新打开（close/reopen）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'add', 'close', 'reopen'], description: '操作类型（默认 list）' },
+        includeClosed: { type: 'boolean', description: 'list 时是否包含已完成需求（默认 false）' },
+        text: { type: 'string', description: 'add 时的需求正文' },
+        id: { type: 'string', description: 'close / reopen 时的需求 ID' },
+        workspace: { type: 'string', description: '可选：工作区绝对路径' },
+      },
+    },
+  },
+  {
+    name: 'memory_wrap',
+    description: '更新当前激活（或指定）话题集的梗概 summary 与可选关键词 keywords，便于跨会话快速恢复上下文。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        summary: { type: 'string', description: '新的话题集梗概（必填，简洁结论性描述）' },
+        keywords: { type: 'array', items: { type: 'string' }, description: '可选：覆盖更新关键词列表' },
+        topicSetId: { type: 'string', description: '可选：指定话题集 ID（默认使用当前会话激活话题集）' },
+        workspace: { type: 'string', description: '可选：工作区绝对路径' },
+      },
+      required: ['summary'],
     },
   },
   {
@@ -352,8 +396,14 @@ export function createWorkbuddyToolRunner(
         case 'memory_export':
           return executeExport(deps, exec)
 
-        case 'memory_ui':
-          return executeUi(exec)
+        case 'memory_ui': {
+          const result = await executeUi(exec)
+          if (result.status === 'ready' && result.url && args.open !== false) {
+            const launch = openUrlInBrowser(result.url)
+            return { ...result, browserOpened: launch.opened }
+          }
+          return result
+        }
 
         case 'memory_status': {
           const cwd = exec.agent?.session?.header?.cwd
@@ -430,6 +480,96 @@ export function createWorkbuddyToolRunner(
             mode: doApply ? 'apply' : 'preview',
             reportText: renderMemoryOrganizeReport(result),
             result,
+          }
+        }
+
+        case 'memory_merge': {
+          const doApply = args.apply === true
+          const rename = typeof args.rename === 'string' && args.rename.trim() ? args.rename.trim() : undefined
+          const result = await mergeTopicSets(
+            { ctx: noCtx, store, logger },
+            { dryRun: !doApply, ...(rename ? { rename } : {}) },
+          )
+          return {
+            status: result.status,
+            mode: doApply ? 'apply' : 'dry-run',
+            reportText: renderMergeReport(result),
+            totals: result.totals,
+            clusters: result.clusters.length,
+            emptySets: result.emptySets.length,
+            applied: result.applied,
+          }
+        }
+
+        case 'memory_reqs': {
+          const cwd = exec.agent?.session?.header?.cwd
+          const workspaceKey = workspaceKeyOf(cwd)
+          const sessionId = String(exec.agent?.id ?? 'wb-default')
+          const action = String(args.action ?? 'list').toLowerCase()
+          if (action === 'add') {
+            const reqText = String(args.text ?? '').trim()
+            if (!reqText) return { status: 'error' as const, message: 'text 不能为空' }
+            const created = await rememberRequirements(store, workspaceKey, [reqText], sessionId, 0, Date.now())
+            return {
+              status: 'ok' as const,
+              action: 'add',
+              createdIds: created,
+              message: created.length > 0 ? `已登记需求 ${created[0]}` : '当前工作区已存在相同未完成需求，未重复添加。',
+            }
+          }
+          if (action === 'close' || action === 'reopen') {
+            const reqId = String(args.id ?? '').trim()
+            if (!reqId) return { status: 'error' as const, message: 'id 不能为空' }
+            const existing = store.requirements.get(reqId)
+            if (!existing || existing.workspaceKey !== workspaceKey) {
+              return { status: 'error' as const, message: `当前工作区找不到需求：${reqId}` }
+            }
+            const nextStatus = action === 'close' ? 'closed' : 'open'
+            await store.requirements.update(reqId, (cur) => ({
+              ...cur,
+              status: nextStatus,
+              ...(nextStatus === 'closed' ? { closedAt: Date.now() } : { closedAt: undefined }),
+            }))
+            return { status: 'ok' as const, action, id: reqId, nextStatus }
+          }
+          const includeClosed = args.includeClosed === true
+          const items = includeClosed
+            ? [...store.requirements.entries()]
+                .filter(([, r]) => r.workspaceKey === workspaceKey)
+                .map(([id, r]) => ({ id, ...r }))
+                .sort((a, b) => b.createdAt - a.createdAt)
+            : openRequirements(store, workspaceKey).map(([id, r]) => ({ id, ...r }))
+          return {
+            status: 'ok' as const,
+            workspaceKey,
+            total: items.length,
+            items,
+          }
+        }
+
+        case 'memory_wrap': {
+          const cwd = exec.agent?.session?.header?.cwd
+          const workspaceKey = workspaceKeyOf(cwd)
+          const sessionId = String(exec.agent?.id ?? 'wb-default')
+          const summary = String(args.summary ?? '').trim().slice(0, 1000)
+          if (!summary) return { status: 'error' as const, message: 'summary 不能为空' }
+          const requestedId = typeof args.topicSetId === 'string' && args.topicSetId.trim() ? args.topicSetId.trim() : undefined
+          const targetId = requestedId || getRouting(store, sessionId)?.activeTopicSetId || listTopicSets(store, workspaceKey)[0]?.[0]
+          if (!targetId) {
+            return { status: 'error' as const, message: '当前工作区还没有活跃话题集，可先调用 memory_new_topicset 创建。' }
+          }
+          const ts = getTopicSet(store, targetId)
+          if (!ts || ts.workspaceKey !== workspaceKey) {
+            return { status: 'error' as const, message: `当前工作区找不到话题集：${targetId}` }
+          }
+          const kw = Array.isArray(args.keywords) ? normalizeTags(args.keywords.map(String)) : undefined
+          await updateTopicSetSummary(store, targetId, summary, kw && kw.length > 0 ? kw : undefined)
+          return {
+            status: 'ok' as const,
+            topicSetId: targetId,
+            title: ts.title,
+            summary,
+            ...(kw && kw.length > 0 ? { keywords: kw } : {}),
           }
         }
 

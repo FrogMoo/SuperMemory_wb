@@ -1,5 +1,5 @@
 ---
-description: 记忆集合整理（默认仅只读预演；传入 apply 才真实执行）
+description: 整理记忆集合（默认预演）
 argument-hint: "[preview | apply]"
 ---
 

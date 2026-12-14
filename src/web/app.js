@@ -11,6 +11,7 @@ const URL_SESSION = URL_PARAMS.get('session') || ''
 const SECTIONS = [
   ['hubs', '中枢会话', 'primary'],
   ['topicsets', '话题集', 'primary'],
+  ['branches', '分支会话', 'primary'],
   ['memories', '记忆', 'primary'],
   ['tools', '固化能力', 'primary'],
   ['overview', '统计', 'primary'],
@@ -19,6 +20,7 @@ const SECTIONS = [
   ['episodes', '归档梗概', 'more'],
   ['filemap', '文件地图', 'more'],
   ['signals', '信号', 'more'],
+  ['settings', '设置', 'more'],
 ]
 
 const state = {
@@ -40,8 +42,21 @@ const state = {
   memVersionOpen: null,
   // R11: 话题集按标题/标签过滤（索引检索，不扫正文）
   tsQuery: '',
-  // R30 需求③: 中枢会话页按话题集筛选分支行（'' = 全部话题集）。
+  // R30 需求③: 按话题集筛选分支行（'' = 全部话题集，'__none__' = 未归属话题集）。
   branchFilter: '',
+  branchQuery: '',
+  // 分支详情（派发历史 + 归档梗概）与完整会话原文钻取状态
+  branchDetail: null,
+  branchDetailData: null,
+  branchDetailLoading: false,
+  branchExpandedDispatches: new Set(),
+  branchTranscriptOpen: false,
+  branchTranscriptData: null,
+  branchTranscriptLoading: false,
+  branchShowTools: true,
+  // WorkBuddy 本地管理台配置快照（对应 DSH 的「设置」页签）
+  settingsData: null,
+  settingsLoading: false,
   editing: new Set(),
   // R19 需求⑦: memory editing is a modal, exactly like the in-app panel.
   editMem: null,
@@ -50,6 +65,13 @@ const state = {
   capConfirm: null,
   // R27：注册新能力表单的展开状态（render 重建 #content 后要保留）。
   capOpen: false,
+}
+
+function visibleSections() {
+  const isWorkbuddy = state.data && state.data.hostMode === 'workbuddy'
+  return isWorkbuddy
+    ? SECTIONS.filter(([id]) => id !== 'hubs')
+    : SECTIONS.filter(([id]) => id !== 'settings')
 }
 
 const $ = (sel) => document.querySelector(sel)
@@ -112,7 +134,7 @@ async function api(path, options = {}) {
   const res = await fetch(API + path, init)
   let json = null
   try { json = await res.json() } catch { /* 非 JSON 错误页 */ }
-  if (res.status === 401) throw new Error('认证失败：请通过 /memory ui 重新打开管理台')
+  if (res.status === 401) throw new Error('认证失败：请通过 /memory-ui 重新打开管理台')
   if (!res.ok || !json || json.ok !== true) throw new Error((json && json.error) || ('HTTP ' + res.status))
   return json
 }
@@ -144,8 +166,16 @@ async function loadState() {
 }
 
 function render() {
+  const sections = visibleSections()
+  if (!sections.some(([id]) => id === state.section)) {
+    state.section = sections[0][0]
+  }
+  const foot = $('.nav-foot')
+  if (foot && state.data && state.data.hostMode === 'workbuddy') {
+    foot.innerHTML = 'WorkBuddy · 本地管理台<br>独立守护进程'
+  }
   let group = ''
-  $('#sections').innerHTML = SECTIONS.map(([id, label, grp]) => {
+  $('#sections').innerHTML = sections.map(([id, label, grp]) => {
     const head = grp !== group ? `<div class="nav-group">${grp === 'primary' ? '记忆中枢' : '运维明细'}</div>` : ''
     group = grp
     return head + `<button type="button" class="nav-item${state.section === id ? ' active' : ''}" data-action="nav" data-id="${id}">${label}</button>`
@@ -155,9 +185,9 @@ function render() {
   $('#gen-at').textContent = state.data ? '更新于 ' + fmtTime(state.data.generatedAt) : ''
   $('#auto-refresh').checked = state.auto
   const renderer = {
-    hubs: renderHubs, overview: renderOverview, topicsets: renderTopicsets, memories: renderMemories,
+    hubs: renderHubs, branches: renderBranches, overview: renderOverview, topicsets: renderTopicsets, memories: renderMemories,
     tools: renderTools, requirements: renderRequirements, dispatch: renderDispatch, episodes: renderEpisodes,
-    filemap: renderFilemap, signals: renderSignals,
+    filemap: renderFilemap, signals: renderSignals, settings: renderSettings,
   }[state.section]
   $('#content').innerHTML = (renderer && state.data ? renderer(state.data) : '<div class="empty">加载中…</div>') + memoryModal() + capRunModal() + capConfirmModal()
 }
@@ -262,7 +292,14 @@ function topicSetCard(t, d, defaultSession) {
         ? `<table><tr><th>分支</th><th>类型</th><th>标题</th><th>标签</th><th>状态</th><th>模型</th><th>最后活跃</th></tr>${t.members.map((m) => {
             // R30 需求④: 分支标签取自最新一次派发记录（与面板/中枢卡同一映射）。
             const meta = branchMeta(d).get(m.sessionId)
-            return `<tr><td>${short(m.sessionId)}</td><td>${m.kind}</td><td>${esc((meta && meta.title) || m.title || '—')}</td><td>${meta && meta.tags.length ? kwHtml(meta.tags) : '<span class="muted">—</span>'}</td><td>${badge(m.status)}</td><td>${esc(m.model || '默认')}${m.modelOverridden ? '（覆盖）' : ''}</td><td>${fmtTime(m.lastActiveAt)}</td></tr>`
+            const hasBranch = Boolean(meta)
+            const idCell = hasBranch
+              ? `<span class="clickable-title" data-action="branch-jump" data-id="${esc(m.sessionId)}" title="点击查看分支详情与会话原文">${short(m.sessionId)}</span>`
+              : short(m.sessionId)
+            const titleCell = hasBranch
+              ? `<span class="clickable-title" data-action="branch-jump" data-id="${esc(m.sessionId)}" title="点击查看分支详情与会话原文">${esc((meta && meta.title) || m.title || '—')}</span>`
+              : esc((meta && meta.title) || m.title || '—')
+            return `<tr><td>${idCell}</td><td>${m.kind}</td><td>${titleCell}</td><td>${meta && meta.tags.length ? kwHtml(meta.tags.filter((x) => !String(x).startsWith('ws:'))) : '<span class="muted">—</span>'}</td><td>${badge(m.status)}</td><td>${esc(m.model || '默认')}${m.modelOverridden ? '（覆盖）' : ''}</td><td>${fmtTime(m.lastActiveAt)}</td></tr>`
           }).join('')}</table>`
         : '<div class="muted" style="padding:6px 0">无分支</div>'}
       <div class="row-meta">创建 ${fmtTime(t.createdAt)} · 更新 ${fmtTime(t.updatedAt)} · 活跃 ${fmtTime(t.lastActiveAt)} · id ${short(t.id)}</div>
@@ -582,6 +619,343 @@ function renderFilemap(d) {
   return head + cards
 }
 
+/** 分支会话详情（派发历史 + 归档梗概 + 跳转会话原文）与列表渲染。 */
+async function loadBranchDetail(branchId) {
+  state.branchDetail = branchId
+  state.branchDetailLoading = true
+  render()
+  try {
+    const res = await api('/branch/detail', { method: 'POST', body: { ws: state.ws, branchSessionId: branchId } })
+    if (state.branchDetail !== branchId) return
+    state.branchDetailData = res
+    // 默认展开最新一条派发记录，方便直接看到任务与交接内容
+    if (res.dispatches && res.dispatches.length > 0 && state.branchExpandedDispatches.size === 0) {
+      state.branchExpandedDispatches.add(res.dispatches[0].id)
+    }
+  } catch (e) {
+    if (state.branchDetail !== branchId) return
+    state.branchDetailData = null
+    showError(e)
+  } finally {
+    if (state.branchDetail === branchId) {
+      state.branchDetailLoading = false
+      render()
+    }
+  }
+}
+
+async function loadBranchTranscript(branchId) {
+  state.branchDetail = branchId
+  state.branchTranscriptOpen = true
+  state.branchTranscriptLoading = true
+  render()
+  try {
+    const res = await api('/branch/transcript', { method: 'POST', body: { ws: state.ws, branchSessionId: branchId } })
+    if (state.branchDetail !== branchId) return
+    state.branchTranscriptData = res
+  } catch (e) {
+    if (state.branchDetail !== branchId) return
+    state.branchTranscriptData = null
+    showError(e)
+  } finally {
+    if (state.branchDetail === branchId) {
+      state.branchTranscriptLoading = false
+      render()
+    }
+  }
+}
+
+function renderBranchTranscript(d) {
+  const branchId = state.branchDetail
+  const b = (state.branchDetailData && state.branchDetailData.branch)
+    || (d.hubBranches || []).find((x) => x.branchSessionId === branchId)
+  const title = b ? b.title : short(branchId)
+  const data = state.branchTranscriptData
+  const allMsgs = (data && data.messages) || []
+  const visibleMsgs = state.branchShowTools
+    ? allMsgs
+    : allMsgs.filter((m) => m.role !== 'tool')
+
+  const crumb = `
+    <div class="crumb">
+      <button class="btn small" type="button" data-action="branch-transcript-back">← 返回分支详情</button>
+      <span class="muted">分支会话 / ${esc(title)} / 会话原文</span>
+      <span class="grow"></span>
+      <label class="muted" style="display:flex;align-items:center;gap:4px;cursor:pointer">
+        <input type="checkbox" id="branch-show-tools"${state.branchShowTools ? ' checked' : ''}> 显示工具调用
+      </label>
+      <button class="btn small" type="button" data-action="branch-transcript-refresh" data-id="${esc(branchId)}">刷新</button>
+    </div>`
+
+  if (state.branchTranscriptLoading && !data) {
+    return crumb + '<div class="panel"><div class="body"><div class="empty">正在读取会话原文…</div></div></div>'
+  }
+
+  const sourceHint = data
+    ? (data.source === 'jsonl'
+        ? `<span class="badge ok">原始会话记录</span> <span class="muted" style="word-break:break-all">${esc(data.path || '')}</span>`
+        : '<span class="badge info">归档摘要视图</span> <span class="muted">未找到本地 .jsonl 原始日志，已按派发任务与归档结果还原</span>')
+    : ''
+
+  const roleLabel = (m) => {
+    if (m.role === 'user') return '<span class="badge info">用户 / 任务指令</span>'
+    if (m.role === 'assistant') return '<span class="badge ok">助手回复</span>'
+    if (m.role === 'reasoning') return '<span class="badge">推理过程</span>'
+    return m.kind === 'call'
+      ? `<span class="badge warn">工具调用 · ${esc(m.name || 'tool')}</span>`
+      : `<span class="badge">工具返回 · ${esc(m.name || 'tool')}${m.status ? ' (' + esc(m.status) + ')' : ''}</span>`
+  }
+
+  const msgCards = visibleMsgs.length
+    ? visibleMsgs.map((m) => {
+        const tsText = m.timestamp ? (isNaN(Number(m.timestamp)) ? fmtTime(Date.parse(m.timestamp)) : fmtTime(Number(m.timestamp))) : ''
+        const bodyHtml = m.role === 'tool'
+          ? `<details${m.kind === 'call' ? '' : ''}><summary class="muted" style="cursor:pointer">展开 / 收起（${m.text.length} 字符）</summary><pre class="code-block">${esc(m.text)}</pre></details>`
+          : `<div class="pre-wrap">${esc(m.text)}</div>`
+        return `
+          <div class="transcript-msg role-${esc(m.role)}">
+            <div class="transcript-head">
+              ${roleLabel(m)}
+              <span class="muted">#${m.seq}</span>
+              <span class="grow"></span>
+              ${tsText && tsText !== '—' ? `<span class="muted">${esc(tsText)}</span>` : ''}
+            </div>
+            ${bodyHtml}
+          </div>`
+      }).join('')
+    : '<div class="empty">该分支会话暂无可展示的原文消息</div>'
+
+  return crumb
+    + `<div class="panel"><header>会话原文 <span class="badge info">${visibleMsgs.length} / ${allMsgs.length} 条</span><span class="grow"></span>${sourceHint}</header>`
+    + `<div class="body"><div class="transcript-list">${msgCards}</div></div></div>`
+}
+
+function renderBranchDetailView(d) {
+  const branchId = state.branchDetail
+  const detail = state.branchDetailData
+  const b = (detail && detail.branch) || (d.hubBranches || []).find((x) => x.branchSessionId === branchId)
+  const stateText = (s) => s === 'working' ? '工作中' : s === 'failed' ? '失败待处理' : '空闲'
+  const statusLabel = (s) => ({
+    queued: '排队中', dispatched: '执行中', observed: '已观察', summarized: '已摘要',
+    delivered: '已交付', failed: '失败', interrupted: '中断',
+  }[s] || s)
+
+  const crumb = `
+    <div class="crumb">
+      <button class="btn small" type="button" data-action="branch-back">← 返回分支会话</button>
+      <span class="muted">分支会话 / ${esc(b ? b.title : short(branchId))}</span>
+      <span class="grow"></span>
+      <button class="btn small" type="button" data-action="branch-detail-refresh" data-id="${esc(branchId)}">刷新</button>
+    </div>`
+
+  if (state.branchDetailLoading && !detail) {
+    return crumb + '<div class="panel"><div class="body"><div class="empty">正在加载分支详情…</div></div></div>'
+  }
+  if (!b) {
+    return crumb + '<div class="panel"><div class="body"><div class="empty">未找到该分支会话记录</div></div></div>'
+  }
+
+  const dispatches = (detail && detail.dispatches) || (d.dispatches || []).filter((x) => x.branchSessionId === branchId)
+  const episodes = (detail && detail.episodes) || (d.episodes || []).filter((x) => x.branchSessionId === branchId)
+  const latestDispatch = dispatches[0]
+  const displayTags = (b.tags || []).filter((t) => !String(t).startsWith('ws:'))
+  const editing = state.editing.has('br:' + branchId)
+  const tsSelectOptions = (d.topicsets || []).map((t) =>
+    `<option value="${esc(t.id)}"${b.topicSetId === t.id ? ' selected' : ''}>${esc(t.title)}${t.status === 'archived' ? '（归档）' : ''}</option>`).join('')
+
+  const headCard = `
+    <div class="panel"><div class="body" data-id="${esc(branchId)}">
+      <div class="list-card-head">
+        ${editing
+          ? `<input type="text" data-role="br-title" value="${esc(b.title)}" placeholder="分支标题" style="flex:1;min-width:200px">`
+          : `<b style="font-size:15px">${esc(b.title)}</b>`}
+        <span class="badge ${b.status === 'working' ? 'ok' : b.status === 'failed' ? 'warn' : ''}">${stateText(b.status)}</span>
+        ${b.topicSetTitle ? `<span class="badge info">话题集 · ${esc(b.topicSetTitle)}</span>` : '<span class="badge">未归属话题集</span>'}
+        ${b.shared ? `<span class="badge info">共享 ${b.hubs.length} 会话</span>` : ''}
+      </div>
+      ${displayTags.length ? `<div class="row-meta" style="margin-top:6px">${kwHtml(displayTags)}</div>` : ''}
+      <div class="mono-id">${esc(branchId)}</div>
+      <div class="meta-grid">
+        <div class="meta-cell"><span class="meta-k">模型</span><span class="meta-v">${esc((latestDispatch && latestDispatch.model) || '—')}</span></div>
+        <div class="meta-cell"><span class="meta-k">能力档位</span><span class="meta-v">${esc((latestDispatch && latestDispatch.capability) || '—')}</span></div>
+        <div class="meta-cell"><span class="meta-k">派发次数</span><span class="meta-v">${dispatches.length} 次</span></div>
+        <div class="meta-cell"><span class="meta-k">来源主会话</span><span class="meta-v">${short(b.hubSessionId)}</span></div>
+        <div class="meta-cell"><span class="meta-k">最近活跃</span><span class="meta-v">${fmtTime(b.lastActivityAt)}</span></div>
+        <div class="meta-cell"><span class="meta-k">会话原文</span><span class="meta-v">${detail && detail.hasTranscript ? '本地 .jsonl 原文可用' : '归档摘要可用'}</span></div>
+      </div>
+      ${editing ? `
+        <div class="form-inline" style="margin-top:10px">
+          <label class="muted">归属话题集</label>
+          <select data-role="br-ts">
+            <option value="">不归属话题集</option>
+            ${tsSelectOptions}
+          </select>
+          <button class="btn small primary" type="button" data-action="branch-save" data-id="${esc(branchId)}">保存</button>
+          <button class="btn small" type="button" data-action="edit-cancel" data-id="br:${esc(branchId)}">取消</button>
+        </div>` : `
+        <div class="row-actions" style="margin-top:10px">
+          <button class="btn primary" type="button" data-action="branch-transcript" data-id="${esc(branchId)}">查看会话原文</button>
+          <button class="btn" type="button" data-action="branch-edit" data-id="${esc(branchId)}">编辑</button>
+          <button class="btn danger" type="button" data-action="branch-del" data-id="${esc(branchId)}">删除</button>
+        </div>`}
+    </div></div>`
+
+  const episodeCards = episodes.length
+    ? `<div class="panel"><header>归档梗概与交付结果 <span class="badge info">${episodes.length}</span></header><div class="body"><div class="card-list">${episodes.map((ep) => `
+        <div class="list-card">
+          <div class="list-card-head">
+            <b>${fmtTime(ep.timeStart)} → ${fmtTime(ep.timeEnd)}</b>
+            <span class="grow"></span>
+            ${ep.result ? '<span class="badge ok">含完整结果</span>' : ''}
+          </div>
+          <div class="list-card-body pre-wrap">${esc(ep.result || ep.summary || '（无梗概）')}</div>
+          ${ep.decisions && ep.decisions.length ? `<div class="row-meta"><b class="muted">决策</b>${ep.decisions.map((x) => `<span class="badge info">${esc(x)}</span>`).join(' ')}</div>` : ''}
+          ${ep.files && ep.files.length ? `<div class="row-meta"><b class="muted">文件</b>${ep.files.map((x) => `<span class="badge">${esc(x)}</span>`).join(' ')}</div>` : ''}
+          ${ep.nextSteps && ep.nextSteps.length ? `<div class="row-meta"><b class="muted">下一步</b>${ep.nextSteps.map((x) => `<span class="badge info">${esc(x)}</span>`).join(' ')}</div>` : ''}
+        </div>`).join('')}</div></div></div>`
+    : ''
+
+  const dispatchCards = dispatches.length
+    ? dispatches.map((x, idx) => {
+        const expanded = state.branchExpandedDispatches.has(x.id)
+        const num = dispatches.length - idx
+        return `
+          <div class="list-card">
+            <div class="dispatch-row-head" data-action="branch-dispatch-toggle" data-id="${esc(x.id)}">
+              <span class="badge">#${num}</span>
+              <b>${esc(x.title || clipText(x.task, 64) || '（无任务标题）')}</b>
+              <span class="badge ${esc(x.status)}">${esc(statusLabel(x.status))}</span>
+              ${x.model ? `<span class="badge info">${esc(x.model)}</span>` : ''}
+              <span class="grow"></span>
+              <span class="muted">${fmtTime(x.createdAt)}</span>
+              <span class="muted">${expanded ? '▾' : '▸'}</span>
+            </div>
+            ${expanded ? `
+              <div class="dispatch-section">
+                <div class="dispatch-label">派发任务</div>
+                <div class="pre-wrap">${esc(x.task || '—')}</div>
+              </div>
+              ${x.handoff ? `
+                <div class="dispatch-section">
+                  <div class="dispatch-label">交接摘要</div>
+                  <div class="pre-wrap">${esc(x.handoff)}</div>
+                </div>` : ''}
+              <div class="row-meta" style="margin-top:8px">
+                <span>派发 ID ${short(x.id)}</span>
+                ${x.turnEndReason ? `<span>终态 ${esc(x.turnEndReason)}</span>` : ''}
+                ${x.capability ? `<span>权限 ${esc(x.capability)}</span>` : ''}
+                <span>更新 ${fmtTime(x.updatedAt)}</span>
+              </div>` : ''}
+          </div>`
+      }).join('')
+    : '<div class="empty">暂无派发历史</div>'
+
+  const dispatchPanel = `<div class="panel"><header>派发历史 <span class="badge info">${dispatches.length}</span><span class="muted">点击每条记录展开完整任务与交接内容</span></header><div class="body"><div class="card-list">${dispatchCards}</div></div></div>`
+
+  return crumb + headCard + dispatchPanel + episodeCards
+}
+
+/** 分支会话管理 — 跨话题集的分支/子代理总览、筛选、重命名、改绑话题集与清理。 */
+function renderBranches(d) {
+  if (state.branchDetail) {
+    return state.branchTranscriptOpen ? renderBranchTranscript(d) : renderBranchDetailView(d)
+  }
+  const allBranches = d.hubBranches || []
+  const filter = state.branchFilter || ''
+  const q = (state.branchQuery || '').trim().toLowerCase()
+  const stateText = (s) => s === 'working' ? '工作中' : s === 'failed' ? '失败待处理' : '空闲'
+
+  // Latest handoff/summary per branch from archived dispatches/episodes
+  const handoffByBranch = new Map()
+  for (const x of d.dispatches || []) {
+    if (!x.branchSessionId || !x.handoff || handoffByBranch.has(x.branchSessionId)) continue
+    handoffByBranch.set(x.branchSessionId, x.handoff)
+  }
+  for (const ep of d.episodes || []) {
+    if (!ep.branchSessionId || !ep.summary || handoffByBranch.has(ep.branchSessionId)) continue
+    handoffByBranch.set(ep.branchSessionId, ep.summary)
+  }
+
+  const rows = allBranches.filter((b) => {
+    if (filter === '__none__') {
+      if (b.topicSetId) return false
+    } else if (filter && b.topicSetId !== filter) {
+      return false
+    }
+    if (!q) return true
+    const hay = [b.title, b.task, b.topicSetTitle, b.branchSessionId, ...(b.tags || [])].join(' ').toLowerCase()
+    return hay.includes(q)
+  })
+
+  const workingCount = allBranches.filter((b) => b.status === 'working').length
+  const failedCount = allBranches.filter((b) => b.status === 'failed').length
+  const setOptions = (d.topicsets || []).map((t) =>
+    `<option value="${esc(t.id)}"${filter === t.id ? ' selected' : ''}>${esc(t.title)}${t.status === 'archived' ? '（归档）' : ''}</option>`).join('')
+  const toolbar = `
+    <div class="toolbar">
+      <select data-role="branch-filter">
+        <option value="">全部话题集</option>
+        ${setOptions}
+        <option value="__none__"${filter === '__none__' ? ' selected' : ''}>未归属话题集</option>
+      </select>
+      <input type="text" id="branch-q" placeholder="按标题、任务或标签搜索分支…" value="${esc(state.branchQuery)}" style="flex:1;min-width:180px">
+      <span class="muted">显示 ${rows.length} / ${allBranches.length}${workingCount ? ` · 工作中 ${workingCount}` : ''}${failedCount ? ` · 失败 ${failedCount}` : ''}</span>
+    </div>`
+
+  const cards = rows.map((b) => {
+    const editing = state.editing.has('br:' + b.branchSessionId)
+    const displayTags = (b.tags || []).filter((t) => !String(t).startsWith('ws:'))
+    const handoff = handoffByBranch.get(b.branchSessionId) || ''
+    const tsSelectOptions = (d.topicsets || []).map((t) =>
+      `<option value="${esc(t.id)}"${b.topicSetId === t.id ? ' selected' : ''}>${esc(t.title)}${t.status === 'archived' ? '（归档）' : ''}</option>`).join('')
+    return `
+      <div class="list-card" data-id="${esc(b.branchSessionId)}">
+        <div class="list-card-head">
+          ${editing
+            ? `<input type="text" data-role="br-title" value="${esc(b.title)}" placeholder="分支标题" style="flex:1;min-width:180px">`
+            : `<b class="clickable-title" data-action="branch-open" data-id="${esc(b.branchSessionId)}" title="点击查看派发历史与会话原文">${esc(b.title)}</b>`}
+          <span class="badge ${b.status === 'working' ? 'ok' : b.status === 'failed' ? 'warn' : ''}">${stateText(b.status)}</span>
+          ${b.shared ? `<span class="badge info">共享 ${b.hubs.length} 会话</span>` : ''}
+          <span class="grow"></span>
+          <span class="muted">${fmtTime(b.lastActivityAt)}</span>
+        </div>
+        ${editing ? `
+          <div class="form-inline" style="margin-top:8px">
+            <label class="muted">归属话题集</label>
+            <select data-role="br-ts">
+              <option value="">不归属话题集</option>
+              ${tsSelectOptions}
+            </select>
+            <button class="btn small primary" type="button" data-action="branch-save" data-id="${esc(b.branchSessionId)}">保存</button>
+            <button class="btn small" type="button" data-action="edit-cancel" data-id="br:${esc(b.branchSessionId)}">取消</button>
+          </div>` : ''}
+        <div class="row-meta">
+          <span>${b.topicSetTitle ? '话题集 ' + esc(b.topicSetTitle) : '未归属话题集'}</span>
+          <span>派发 ${b.dispatches} 次</span>
+          <span>分支 ${short(b.branchSessionId)}</span>
+          ${b.hubSessionId ? `<span>来源会话 ${short(b.hubSessionId)}</span>` : ''}
+        </div>
+        ${displayTags.length ? `<div class="row-meta">${kwHtml(displayTags)}</div>` : ''}
+        ${b.task ? `<div class="list-card-body clamp" title="点击展开/收起"><span class="muted">任务：</span>${esc(b.task)}</div>` : ''}
+        ${handoff ? `<div class="list-card-body clamp" title="点击展开/收起"><span class="muted">交接摘要：</span>${esc(handoff)}</div>` : ''}
+        ${editing ? '' : `
+          <div class="row-actions" style="margin-top:6px">
+            <button class="btn small primary" type="button" data-action="branch-open" data-id="${esc(b.branchSessionId)}">查看详情</button>
+            <button class="btn small" type="button" data-action="branch-transcript" data-id="${esc(b.branchSessionId)}">会话原文</button>
+            <button class="btn small" type="button" data-action="branch-edit" data-id="${esc(b.branchSessionId)}">编辑</button>
+            <button class="btn small danger" type="button" data-action="branch-del" data-id="${esc(b.branchSessionId)}">删除</button>
+          </div>`}
+      </div>`
+  }).join('')
+
+  const body = allBranches.length === 0
+    ? '<div class="empty">当前工作区还没有分支/子代理会话记录（委派子代理完成后会自动归档到此页）</div>'
+    : toolbar + (rows.length ? `<div class="card-list">${cards}</div>` : '<div class="empty">没有符合筛选条件的分支会话</div>')
+
+  return `<div class="panel"><header>分支会话 <span class="badge info">${allBranches.length}</span><span class="muted">点击分支查看派发历史与会话原文</span></header>`
+    + `<div class="body">${body}</div></div>`
+}
+
 /** R18: 中枢会话 — top-level sessions that belong to no topic set. */
 function renderHubs(d) {
   const hubs = d.hubs || []
@@ -881,6 +1255,130 @@ function renderSignals(d) {
     + `<div class="body"><div class="card-list">${cards}</div></div></div>`
 }
 
+async function loadSettings() {
+  state.settingsLoading = true
+  render()
+  try {
+    const res = await api('/settings/get')
+    state.settingsData = res.settings || null
+  } catch (e) {
+    showError(e)
+  } finally {
+    state.settingsLoading = false
+    render()
+  }
+}
+
+function renderSettings() {
+  if (state.settingsLoading && !state.settingsData) {
+    return '<div class="panel"><header>设置</header><div class="body"><div class="empty">正在读取配置…</div></div></div>'
+  }
+  const s = state.settingsData
+  if (!s) {
+    return '<div class="panel"><header>设置</header><div class="body"><button class="btn" type="button" data-action="settings-reload">读取配置</button></div></div>'
+  }
+  return `
+    <form data-form="wb-settings">
+      <div class="panel">
+        <header>安全护栏与协同模式 <span class="badge ok">即时生效</span></header>
+        <div class="body">
+          <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer">
+            <input type="checkbox" name="hubReadonly"${s.guard && s.guard.hubReadonly ? ' checked' : ''}>
+            <span><b>启用主会话只读护栏（guard.hubReadonly）</b><br>
+            <span class="muted">开启后，主会话直接调用 Write / Edit / Bash / sm_cap_run 会被 PreToolUse 拦截并引导委派给 sm-executor 子代理；只读工具与子代理自动放行。</span></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="panel">
+        <header>召回、话题集与后台维护 <span class="badge ok">即时生效</span></header>
+        <div class="body">
+          <div class="meta-grid" style="border-top:0;margin-top:0;padding-top:0">
+            <div class="meta-cell">
+              <label class="meta-k">检索档位（recall.profile）</label>
+              <select name="recallProfile">
+                <option value="balanced"${s.recall.profile === 'balanced' ? ' selected' : ''}>balanced（推荐：两级去偏）</option>
+                <option value="strict"${s.recall.profile === 'strict' ? ' selected' : ''}>strict（更严格高置信）</option>
+                <option value="legacy"${s.recall.profile === 'legacy' ? ' selected' : ''}>legacy（旧版兼容）</option>
+              </select>
+            </div>
+            <div class="meta-cell">
+              <label class="meta-k">单轮最大召回条数（1–20）</label>
+              <input type="text" name="recallMaxItems" value="${esc(s.recall.maxItems)}">
+            </div>
+            <div class="meta-cell">
+              <label class="meta-k">首轮注入预算字符（400–12000）</label>
+              <input type="text" name="recallMaxChars" value="${esc(s.recall.maxChars)}">
+            </div>
+            <div class="meta-cell">
+              <label class="meta-k">话题漂移挂起轮数（1–20）</label>
+              <input type="text" name="routeDriftTurns" value="${esc(s.route.driftTurns)}">
+            </div>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:6px;margin-top:10px">
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" name="repeatEnabled"${s.recall.repeatEnabled ? ' checked' : ''}> 启用过程内再召回（PostToolUse 报错/每 3 步补充注入）</label>
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" name="capIndexEnabled"${s.recall.capabilityIndexEnabled ? ' checked' : ''}> 启用首轮固化能力索引卡注入</label>
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" name="routeEnabled"${s.route.enabled ? ' checked' : ''}> 启用话题集自动归集、复用与路由（D1–D7）</label>
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" name="routeHint"${s.route.hint ? ' checked' : ''}> 允许注入相关话题候选提示卡</label>
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" name="maintEnabled"${s.maintenance.enabled ? ' checked' : ''}> 启用后台增量抽取事实、需求与重复任务信号（Stop Hook）</label>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <header>本地守护进程与固定书签 <span class="badge warn">下次拉起生效</span></header>
+        <div class="body">
+          <div class="meta-grid" style="border-top:0;margin-top:0;padding-top:0">
+            <div class="meta-cell">
+              <label class="meta-k">监听端口（0 = 自动随机；固定如 18765）</label>
+              <input type="text" name="daemonPort" value="${esc(s.daemon.port)}">
+            </div>
+            <div class="meta-cell">
+              <label class="meta-k">空闲自动休眠（分钟；0 = 常驻）</label>
+              <input type="text" name="idleExitMinutes" value="${esc(s.daemon.idleExitMinutes)}">
+            </div>
+            <div class="meta-cell">
+              <label class="meta-k">管理台访问口令（留空 = 每次随机；固定便于书签）</label>
+              <input type="text" name="uiToken" value="${esc(s.ui.token || '')}" placeholder="留空自动生成随机口令">
+            </div>
+          </div>
+          <div class="row-meta" style="margin-top:8px">
+            <span>配置文件 ${esc(s.configPath)}</span>
+            <span>记忆库 ${esc(s.storePath)}</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <header>可选外部轻量模型（OpenAI 兼容，留空保持纯规则离线）</header>
+        <div class="body">
+          <label style="display:flex;align-items:center;gap:6px;cursor:pointer;margin-bottom:8px">
+            <input type="checkbox" name="llmEnabled"${s.llm.enabled ? ' checked' : ''}> 启用外部轻量模型增强
+          </label>
+          <div class="meta-grid" style="border-top:0;margin-top:0;padding-top:0">
+            <div class="meta-cell">
+              <label class="meta-k">Base URL</label>
+              <input type="text" name="llmBaseUrl" value="${esc(s.llm.baseUrl || '')}" placeholder="https://api.deepseek.com/v1">
+            </div>
+            <div class="meta-cell">
+              <label class="meta-k">Model</label>
+              <input type="text" name="llmModel" value="${esc(s.llm.model || '')}" placeholder="deepseek-chat">
+            </div>
+            <div class="meta-cell">
+              <label class="meta-k">API Key（${s.llm.hasApiKey ? '已配置，留空保持不变' : '未配置'}）</label>
+              <input type="text" name="llmApiKey" value="" placeholder="${s.llm.hasApiKey ? '留空保留原密钥；输入新值覆盖' : '可选'}">
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <button class="btn primary" type="submit">保存设置</button>
+        <button class="btn" type="button" data-action="settings-reload">重新读取</button>
+      </div>
+    </form>`
+}
+
 /* ---------- 事件 ---------- */
 
 document.addEventListener('click', async (ev) => {
@@ -903,9 +1401,97 @@ document.addEventListener('click', async (ev) => {
     finally { btn.disabled = false }
   }
   switch (action) {
-    case 'nav': state.section = id; location.hash = id; render(); return
+    case 'nav':
+      if (id === 'branches') {
+        state.branchDetail = null
+        state.branchDetailData = null
+        state.branchTranscriptOpen = false
+        state.branchTranscriptData = null
+        state.branchExpandedDispatches.clear()
+      }
+      state.section = id
+      location.hash = id
+      if (id === 'settings' && !state.settingsData) {
+        void loadSettings()
+        return
+      }
+      render()
+      return
+    case 'settings-reload':
+      void loadSettings()
+      return
+    case 'branch-jump':
+      state.section = 'branches'
+      location.hash = 'branches'
+      state.branchExpandedDispatches.clear()
+      state.branchTranscriptOpen = false
+      state.branchTranscriptData = null
+      void loadBranchDetail(id)
+      return
     case 'ts-edit': state.editing.add('ts:' + id); render(); return
     case 'req-edit': state.editing.add('req:' + id); render(); return
+    case 'branch-open':
+      state.branchExpandedDispatches.clear()
+      state.branchTranscriptOpen = false
+      state.branchTranscriptData = null
+      void loadBranchDetail(id)
+      return
+    case 'branch-back':
+      state.branchDetail = null
+      state.branchDetailData = null
+      state.branchTranscriptOpen = false
+      state.branchTranscriptData = null
+      state.branchExpandedDispatches.clear()
+      render()
+      return
+    case 'branch-detail-refresh':
+      void loadBranchDetail(id)
+      return
+    case 'branch-dispatch-toggle':
+      if (state.branchExpandedDispatches.has(id)) state.branchExpandedDispatches.delete(id)
+      else state.branchExpandedDispatches.add(id)
+      render()
+      return
+    case 'branch-transcript':
+      if (!state.branchDetailData || state.branchDetail !== id) {
+        void loadBranchDetail(id)
+      }
+      void loadBranchTranscript(id)
+      return
+    case 'branch-transcript-refresh':
+      void loadBranchTranscript(id)
+      return
+    case 'branch-transcript-back':
+      state.branchTranscriptOpen = false
+      render()
+      return
+    case 'branch-edit': state.editing.add('br:' + id); render(); return
+    case 'branch-save': {
+      const container = btn.closest('.list-card') || btn.closest('.body')
+      const title = container ? container.querySelector('[data-role="br-title"]').value : ''
+      const topicSetId = container ? container.querySelector('[data-role="br-ts"]').value : ''
+      await run(async () => {
+        await post('/branch/update', { ws: state.ws, branchSessionId: id, title, topicSetId })
+        state.editing.delete('br:' + id)
+        if (state.branchDetail === id) {
+          state.branchDetailData = await api('/branch/detail', { method: 'POST', body: { ws: state.ws, branchSessionId: id } })
+        }
+        toast('分支会话已更新')
+      })
+      return
+    }
+    case 'branch-del':
+      if (!confirm('删除该分支会话在当前工作区的派发记录并解除话题集成员关联（不可恢复）。确定？')) return
+      await run(async () => {
+        await post('/branch/delete', { ws: state.ws, branchSessionId: id })
+        if (state.branchDetail === id) {
+          state.branchDetail = null
+          state.branchDetailData = null
+          state.branchTranscriptOpen = false
+          state.branchTranscriptData = null
+        }
+        toast('分支会话记录已删除')
+      }); return
     case 'mem-edit': {
       const memory = (state.data && state.data.memories || []).find((m) => m.id === id)
       if (!memory) return
@@ -1081,7 +1667,7 @@ document.addEventListener('click', async (ev) => {
 let searchTimer = 0
 document.addEventListener('input', (ev) => {
   const t = ev.target
-  if (!t || (t.id !== 'mem-q' && t.id !== 'ts-q')) return
+  if (!t || (t.id !== 'mem-q' && t.id !== 'ts-q' && t.id !== 'branch-q')) return
   if (ev.isComposing) return
   const id = t.id
   const value = t.value
@@ -1091,9 +1677,12 @@ document.addEventListener('input', (ev) => {
     if (id === 'mem-q') {
       if (state.memQuery === value) return
       state.memQuery = value
-    } else {
+    } else if (id === 'ts-q') {
       if (state.tsQuery === value) return
       state.tsQuery = value
+    } else {
+      if (state.branchQuery === value) return
+      state.branchQuery = value
     }
     render()
     const next = $('#' + id)
@@ -1115,8 +1704,15 @@ document.addEventListener('change', async (ev) => {
   const t = ev.target
   if (t.id === 'ws-select') {
     state.ws = t.value
+    state.branchDetail = null
+    state.branchDetailData = null
+    state.branchTranscriptOpen = false
+    state.branchTranscriptData = null
     localStorage.setItem('sm-ws', state.ws)
     await loadState()
+  } else if (t.id === 'branch-show-tools') {
+    state.branchShowTools = t.checked
+    render()
   } else if (t.id === 'auto-refresh') {
     state.auto = t.checked
     localStorage.setItem('sm-auto', state.auto ? '1' : '0')
@@ -1136,6 +1732,13 @@ document.addEventListener('change', async (ev) => {
     const pos = t.selectionStart
     render()
     const q = $('#ts-q')
+    if (q) { q.focus(); q.setSelectionRange(pos, pos) }
+  } else if (t.id === 'branch-q') {
+    if (state.branchQuery === t.value) return
+    state.branchQuery = t.value
+    const pos = t.selectionStart
+    render()
+    const q = $('#branch-q')
     if (q) { q.focus(); q.setSelectionRange(pos, pos) }
   } else if (t.matches('[data-role="branch-filter"]')) {
     // R30 需求③: 中枢会话页按话题集筛选分支行（本地过滤，无需重新拉取）。
@@ -1179,6 +1782,42 @@ document.addEventListener('submit', async (ev) => {
         writeConfirm: fd.get('writeConfirm') === 'on', runnable: fd.get('runnable') === 'on',
       } })
       toast(entry ? '能力已注册（知识面 + 执行面）' : '仅知识能力已注册')
+    } else if (kind === 'wb-settings') {
+      const num = (k, fallback) => { const n = Number(val(k)); return Number.isFinite(n) ? n : fallback }
+      const r = await api('/settings/update', {
+        method: 'POST',
+        body: {
+          guard: { hubReadonly: fd.get('hubReadonly') === 'on' },
+          recall: {
+            profile: val('recallProfile') || 'balanced',
+            maxItems: num('recallMaxItems', 5),
+            maxChars: num('recallMaxChars', 2400),
+            repeatEnabled: fd.get('repeatEnabled') === 'on',
+            capabilityIndexEnabled: fd.get('capIndexEnabled') === 'on',
+          },
+          route: {
+            enabled: fd.get('routeEnabled') === 'on',
+            hint: fd.get('routeHint') === 'on',
+            driftTurns: num('routeDriftTurns', 3),
+          },
+          maintenance: { enabled: fd.get('maintEnabled') === 'on' },
+          daemon: {
+            port: num('daemonPort', 0),
+            idleExitMinutes: num('idleExitMinutes', 30),
+          },
+          ui: { token: val('uiToken') },
+          llm: {
+            enabled: fd.get('llmEnabled') === 'on',
+            baseUrl: val('llmBaseUrl'),
+            model: val('llmModel'),
+            ...(val('llmApiKey') ? { apiKey: val('llmApiKey') } : {}),
+          },
+        },
+      })
+      state.settingsData = r.settings || state.settingsData
+      toast(r.restartRequired ? '设置已保存（端口/口令/休眠时长将在下次守护进程重启后生效）' : '设置已保存并即时生效')
+      render()
+      return
     }
     form.reset()
     await loadState()

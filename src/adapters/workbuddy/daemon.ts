@@ -25,10 +25,17 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { expireProposals } from '../../capability.ts'
 import { setCapabilityHostDir } from '../../skill-forge/storage.ts'
 import { createStandaloneWebui, resolveStaticDir } from '../../webui.ts'
 import { openFileStore } from '../store/file-store.ts'
-import { loadWorkbuddyConfig, normalizeWorkbuddyCwd, type WorkbuddyConfig } from './config.ts'
+import {
+  loadWorkbuddyConfig,
+  normalizeWorkbuddyCwd,
+  serializeWorkbuddySettings,
+  updateWorkbuddySettings,
+  type WorkbuddyConfig,
+} from './config.ts'
 import { createWorkbuddyHookEngine, type WorkbuddyHookPayload } from './hooks.ts'
 import { createWorkbuddyToolRunner } from './tool-runner.ts'
 import { extractWorkbuddyUserText } from './transcript.ts'
@@ -171,6 +178,8 @@ export async function startWorkbuddyDaemon(
   setCapabilityHostDir('.workbuddy', process.env.SUPERMEMORY_WB_HOME?.trim() || join(homedir(), '.workbuddy'))
 
   const store = await openFileStore(config.storePath, logger)
+  // Best-effort cleanup of expired auto-proposals on daemon boot (mirrors DSH).
+  void expireProposals(store).catch(() => {})
   const toolRunner = createWorkbuddyToolRunner(store, config, logger)
   const hookEngine = createWorkbuddyHookEngine(store, config, logger)
   const token = randomUUID()
@@ -190,6 +199,10 @@ export async function startWorkbuddyDaemon(
       token: config.ui.token,
       collectionProfile: config.recall.profile,
       staticDir: resolveWorkbuddyWebDir(),
+      settings: {
+        read: () => serializeWorkbuddySettings(config),
+        update: (body) => updateWorkbuddySettings(config, body),
+      },
     },
     () => listeningPort,
     logger,

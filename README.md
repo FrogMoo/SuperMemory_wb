@@ -201,9 +201,9 @@ pnpm install:dsh        # 等价于 node scripts/install-into-dsh.mjs
 
 - **架构形态**：单主本地守护进程（Local Daemon，单端口同时承载 `/bridge/*` 与独立 Web 管理台 `/supermemory/*`）+ `.codebuddy-plugin/plugin.json` 内联 stdio `mcpServers` + fail-open Hook CLI（`lib/hook-cli.js`）+ 独立 19 表 zod v2 存储（默认 `~/.workbuddy/supermemory/store.json`，可通过 `SUPERMEMORY_STORE_PATH` 覆写）。
 - **核心能力清单**：
-  - **14 个 MCP 工具**：`memory_remember` · `memory_recall` · `memory_history` · `memory_topicsets` · `memory_new_topicset` · `memory_scan` · `memory_export` · `memory_ui` · `memory_status` · `memory_doctor` · `memory_organize` · `memory_toolize` · `sm_cap_doc` · `sm_cap_run`；
-  - **7 个生命周期 Hooks**（`hooks/hooks.json`）：`SessionStart`（记忆约定）· `UserPromptSubmit`（R63 首轮召回 + D1–D7 话题集路由 + `[supermemory-相关能力]` 索引卡，共享预算，自动剥离 `<system-reminder>` 与 Windows 盘符大小写归一化）· `PostToolUse`（过程内再召回 + 去重）· `PreToolUse`（可选中枢只读护栏，默认 `guard.hubReadonly=false`）· `SubagentStop`（子代理结果与交接摘要自动归档）· `Stop` / `SessionEnd`（增量 JSONL 后台事实/需求抽取）；
-  - **7 个斜杠命令**（`commands/`）：`/memory-status` · `/memory-switch` · `/memory-doctor` · `/memory-ui` · `/memory-export` · `/memory-organize` · `/memory-tools`；
+  - **17 个 MCP 工具**：`memory_remember` · `memory_recall` · `memory_history` · `memory_topicsets` · `memory_new_topicset` · `memory_scan` · `memory_export` · `memory_ui` · `memory_status` · `memory_doctor` · `memory_organize` · `memory_merge` · `memory_reqs` · `memory_wrap` · `memory_toolize` · `sm_cap_doc` · `sm_cap_run`；
+  - **7 个生命周期 Hooks**（`hooks/hooks.json`）：`SessionStart`（记忆约定）· `UserPromptSubmit`（R63 首轮召回 + D1–D7 话题集路由 + `[supermemory-相关分支会话]` + `[supermemory-相关能力]` 索引卡 + `/memory-ui` 回车自动弹浏览器）· `PostToolUse`（过程内再召回 + 去重 + 任务工具序列采样）· `PreToolUse`（可选中枢只读护栏，默认 `guard.hubReadonly=false`）· `SubagentStop`（子代理结果、交接摘要与 `.jsonl` 原文路径自动归档 + 话题集自动归集）· `Stop` / `SessionEnd`（增量 JSONL 后台事实/需求抽取 + 话题集自动新建/复用 + R50 重复任务信号与自动提案）；
+  - **10 个快捷指令**（安装到 `~/.workbuddy/commands/`，避免插件长前缀）：`/memory-ui` · `/memory-status` · `/memory-switch` · `/memory-doctor` · `/memory-merge` · `/memory-organize` · `/memory-reqs` · `/memory-wrap` · `/memory-export` · `/memory-tools`；
   - **2 个原生子代理**（`agents/`）：`sm-executor`（执行）与 `sm-reviewer`（只读审阅/调研）；
   - **统一能力知识面**：落盘 `<仓库>/.workbuddy/capabilities/<name>.md`，`sm_cap_run` 默认预演、写操作须显式 `confirm=true`。
 

@@ -1,5 +1,5 @@
 ---
-description: 查看或管理当前工作区的统一能力（知识面 .workbuddy/capabilities/*.md + 执行面 sm_cap_run）与待接受提案
+description: 查看或管理工作区统一能力
 argument-hint: "[list | refresh | cleanup]"
 ---
 

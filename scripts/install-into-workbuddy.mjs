@@ -7,7 +7,7 @@
  *   node scripts/install-into-workbuddy.mjs
  *   node scripts/install-into-workbuddy.mjs --uninstall
  */
-import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -23,6 +23,35 @@ const WB_HOME = process.env.SUPERMEMORY_WB_HOME || join(homedir(), '.workbuddy')
 const DATA_DIR = process.env.SUPERMEMORY_WB_DATA_DIR || join(WB_HOME, 'supermemory')
 const BACKUP_DIR = join(DATA_DIR, 'backup')
 const CACHE_PLUGIN_ROOT = join(WB_HOME, 'plugins', 'cache', MARKETPLACE_DIR_NAME, PLUGIN_NAME)
+const USER_COMMANDS_DIR = join(WB_HOME, 'commands')
+const MANAGED_COMMANDS = [
+  'memory-ui.md',
+  'memory-status.md',
+  'memory-switch.md',
+  'memory-doctor.md',
+  'memory-organize.md',
+  'memory-export.md',
+  'memory-tools.md',
+  'memory-merge.md',
+  'memory-reqs.md',
+  'memory-wrap.md',
+]
+const LEGACY_COMMANDS = [
+  'sm-ui.md',
+  'sm-status.md',
+  'sm-switch.md',
+  'sm-doctor.md',
+  'sm-organize.md',
+  'sm-export.md',
+  'sm-tools.md',
+  'supermemory-ui.md',
+  'supermemory-status.md',
+  'supermemory-switch.md',
+  'supermemory-doctor.md',
+  'supermemory-organize.md',
+  'supermemory-export.md',
+  'supermemory-tools.md',
+]
 
 const uninstall = process.argv.includes('--uninstall')
 
@@ -85,7 +114,14 @@ async function runUninstall() {
     rmSync(mktCacheDir, { recursive: true, force: true })
   }
 
-  console.log(`已从 WorkBuddy 卸载 ${PLUGIN_KEY}（记忆数据保留于 ${DATA_DIR}）。`)
+  for (const file of [...MANAGED_COMMANDS, ...LEGACY_COMMANDS]) {
+    const cmdPath = join(USER_COMMANDS_DIR, file)
+    if (existsSync(cmdPath)) {
+      rmSync(cmdPath, { force: true })
+    }
+  }
+
+  console.log(`已从 WorkBuddy 卸载 ${PLUGIN_KEY} 及快捷指令（记忆数据保留于 ${DATA_DIR}）。`)
 }
 
 async function runInstall() {
@@ -106,7 +142,32 @@ async function runInstall() {
     rmSync(CACHE_PLUGIN_ROOT, { recursive: true, force: true })
   }
   mkdirSync(installDir, { recursive: true })
-  cpSync(DIST_PLUGIN, installDir, { recursive: true, force: true })
+  cpSync(DIST_PLUGIN, installDir, {
+    recursive: true,
+    force: true,
+    // WorkBuddy prefixes plugin-bundled commands with `<mkt>:<plugin>:<name>:<cmd>`
+    // (e.g. `/local-supermemory:supermemory:supermemory:...`). Exclude `commands/`
+    // from the plugin cache and install concise `memory-*.md` user commands
+    // directly under `~/.workbuddy/commands/` so they show cleanly as `/memory-ui`, etc.
+    filter: (src) => resolve(src) !== resolve(DIST_PLUGIN, 'commands'),
+  })
+
+  for (const file of LEGACY_COMMANDS) {
+    const legacyPath = join(USER_COMMANDS_DIR, file)
+    if (existsSync(legacyPath)) {
+      rmSync(legacyPath, { force: true })
+    }
+  }
+
+  const srcCommandsDir = join(DIST_PLUGIN, 'commands')
+  if (existsSync(srcCommandsDir)) {
+    mkdirSync(USER_COMMANDS_DIR, { recursive: true })
+    for (const entry of readdirSync(srcCommandsDir)) {
+      if (entry.endsWith('.md')) {
+        copyFileSync(join(srcCommandsDir, entry), join(USER_COMMANDS_DIR, entry))
+      }
+    }
+  }
 
   const installedFile = join(WB_HOME, 'plugins', 'installed_plugins.json')
   backupOnce(installedFile, 'installed_plugins.json')
@@ -134,6 +195,7 @@ async function runInstall() {
   console.log(`SuperMemory WorkBuddy 插件 v${version} 已安装：`)
   console.log(`  - 插件标识: ${PLUGIN_KEY}`)
   console.log(`  - 安装目录: ${installDir}`)
+  console.log(`  - 快捷指令: ${USER_COMMANDS_DIR} (${MANAGED_COMMANDS.map((f) => '/' + f.replace(/\.md$/, '')).join(', ')})`)
   console.log(`  - 独立记忆库: ${join(DATA_DIR, 'store.json')}`)
   console.log('请重启 WorkBuddy 桌面端并新建对话生效（卸载可执行: node scripts/install-into-workbuddy.mjs --uninstall）。')
 }

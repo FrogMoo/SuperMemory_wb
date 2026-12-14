@@ -40,7 +40,8 @@ import { createTopicSet, setRouting, touchTopicSet } from './topicsets.ts'
 import { TOPIC_SET_TITLE_MAX_CHARS, clipEllipsis } from './title.ts'
 import { newId, workspaceKeyOf, type Store } from './store.ts'
 import { listHubSessions } from './hub-sessions.ts'
-import { listWorkspaceBranches } from './hub-branches.ts'
+import { compareDispatchesNewestFirst, listWorkspaceBranches, projectBranch } from './hub-branches.ts'
+import { findWorkbuddyBranchTranscript, readWorkbuddyFullTranscript, type TranscriptEntry } from './adapters/workbuddy/transcript.ts'
 import {
   acceptProposal as acceptCapabilityProposal, bumpCapabilityRun, capabilityAppliesToWorkspace,
   declineProposal as declineCapabilityProposal, deleteCapability, editCapability,
@@ -111,6 +112,11 @@ export interface StandaloneWebui {
   dispose(): void
 }
 
+export interface StandaloneWebuiSettingsHandler {
+  read: () => Record<string, unknown>
+  update: (body: Record<string, unknown>) => Record<string, unknown> | Promise<Record<string, unknown>>
+}
+
 /**
  * Mount the Web management console onto an external HTTP server (e.g. the
  * WorkBuddy Local Daemon) without requiring a DSH Cordis `Context`.
@@ -118,7 +124,7 @@ export interface StandaloneWebui {
  */
 export function createStandaloneWebui(
   store: Store,
-  config: Omit<WebuiConfig, 'carrier'> & { staticDir?: string },
+  config: Omit<WebuiConfig, 'carrier'> & { staticDir?: string; settings?: StandaloneWebuiSettingsHandler },
   getPort: () => number,
   logger: Logger,
 ): StandaloneWebui {
@@ -139,7 +145,7 @@ export function createStandaloneWebui(
           return sendJson(res, 401, { ok: false, error: 'unauthorized — reopen the console via memory_ui' }, head)
         }
         const route = sub.slice('/api/'.length)
-        const readOnly = route === 'workspaces' || route === 'state'
+        const readOnly = route === 'workspaces' || route === 'state' || route === 'settings/get'
         let body: Json
         if (req.method === 'POST') {
           try {
@@ -150,7 +156,7 @@ export function createStandaloneWebui(
           }
         } else if (req.method === 'GET' && readOnly) body = Object.fromEntries(url.searchParams.entries())
         else return sendJson(res, 405, { ok: false, error: readOnly ? 'GET or POST required' : 'POST required' }, head)
-        return await handleApi(res, route, body, store, logger, undefined, collectionPolicy)
+        return await handleApi(res, route, body, store, logger, undefined, collectionPolicy, config.settings)
       }
       if (req.method !== 'GET' && !head) return sendJson(res, 405, { ok: false, error: 'GET required' }, head)
       return await serveStatic(res, sub, head, staticDir, authorized ? token : '')
@@ -399,14 +405,24 @@ async function handleApi(
   logger: Logger,
   ctx?: Context,
   writePolicy: CollectionWritePolicy = collectionWritePolicy(undefined),
+  settingsHandler?: StandaloneWebuiSettingsHandler,
 ): Promise<void> {
   const ws = text(body.ws)
   const fail = (error: string) => sendJson(res, 400, { ok: false, error })
   // Every mutating endpoint writes a workspace-scoped row; an empty ws used to
   // create rows that belong to NO workspace (invisible to every filter, and a
   // silent cross-workspace leak once a workspace later matched the empty key).
-  if (route !== 'workspaces' && !ws) return fail('ws 不能为空')
+  if (route !== 'workspaces' && route !== 'settings/get' && route !== 'settings/update' && !ws) return fail('ws 不能为空')
   switch (route) {
+    case 'settings/get': {
+      if (!settingsHandler) return fail('当前宿主模式不支持 Web 管理台设置读写')
+      return sendJson(res, 200, { ok: true, settings: settingsHandler.read() })
+    }
+    case 'settings/update': {
+      if (!settingsHandler) return fail('当前宿主模式不支持 Web 管理台设置读写')
+      const updated = await settingsHandler.update(body)
+      return sendJson(res, 200, { ok: true, ...updated })
+    }
     case 'workspaces':
       return sendJson(res, 200, { ok: true, workspaces: listWorkspaces(store) })
     case 'state': {
@@ -425,7 +441,7 @@ async function handleApi(
       try {
         hubBranches = listWorkspaceBranches(store, ws)
       } catch { /* the section renders without branch rows */ }
-      return sendJson(res, 200, { ok: true, ...buildState(store, ws), hubs, hubBranches })
+      return sendJson(res, 200, { ok: true, hostMode: ctx ? 'dsh' : 'workbuddy', ...buildState(store, ws), hubs, hubBranches })
     }
     case 'memory/create': {
       const memText = text(body.text)
@@ -687,6 +703,238 @@ async function handleApi(
       logger.info(`supermemory: webui deleted dispatch ${id} (+${outbox} outbox rows)`)
       return sendJson(res, 200, { ok: true, outbox })
     }
+    case 'branch/detail': {
+      const branchId = text(body.branchSessionId)
+      if (!branchId) return fail('branchSessionId 不能为空')
+      const wsTsIds = tsIdsOf(store, ws)
+      const branchDispatches: Array<{ id: string } & Dispatch> = []
+      for (const [dispatchId, row] of store.dispatches.entries()) {
+        if (row.branchSessionId !== branchId) continue
+        const wsTags = (row.tags ?? []).filter((t) => t.startsWith('ws:'))
+        const inWs = row.topicSetId
+          ? wsTsIds.has(row.topicSetId)
+          : (wsTags.length === 0 || wsTags.includes('ws:' + ws))
+        if (!inWs) continue
+        branchDispatches.push({ id: dispatchId, ...row })
+      }
+      if (branchDispatches.length === 0) return fail('当前工作区未找到该分支会话')
+      branchDispatches.sort(compareDispatchesNewestFirst)
+
+      const branch = projectBranch(store, branchId, branchDispatches)
+      const branchEpisodes: Array<{ id: string } & Episode> = []
+      for (const [epId, ep] of store.episodes.entries()) {
+        if (ep.branchSessionId !== branchId) continue
+        if (ep.topicSetId && !wsTsIds.has(ep.topicSetId)) continue
+        branchEpisodes.push({ id: epId, ...ep })
+      }
+      branchEpisodes.sort((a, b) => (b.timeEnd || b.timeStart || 0) - (a.timeEnd || a.timeStart || 0))
+
+      const storedPath = branchDispatches.find((d) => d.transcriptPath)?.transcriptPath
+      const transcriptPath = findWorkbuddyBranchTranscript(branchId, {
+        storedPath,
+        hubSessionId: branchDispatches[0]?.hubSessionId,
+      })
+      return sendJson(res, 200, {
+        ok: true,
+        branch,
+        dispatches: branchDispatches,
+        episodes: branchEpisodes,
+        hasTranscript: Boolean(transcriptPath),
+        transcriptPath: transcriptPath ?? '',
+      })
+    }
+    case 'branch/transcript': {
+      const branchId = text(body.branchSessionId)
+      if (!branchId) return fail('branchSessionId 不能为空')
+      const wsTsIds = tsIdsOf(store, ws)
+      const branchDispatches: Array<{ id: string } & Dispatch> = []
+      for (const [dispatchId, row] of store.dispatches.entries()) {
+        if (row.branchSessionId !== branchId) continue
+        const wsTags = (row.tags ?? []).filter((t) => t.startsWith('ws:'))
+        const inWs = row.topicSetId
+          ? wsTsIds.has(row.topicSetId)
+          : (wsTags.length === 0 || wsTags.includes('ws:' + ws))
+        if (!inWs) continue
+        branchDispatches.push({ id: dispatchId, ...row })
+      }
+      if (branchDispatches.length === 0) return fail('当前工作区未找到该分支会话')
+      branchDispatches.sort(compareDispatchesNewestFirst)
+
+      const storedPath = branchDispatches.find((d) => d.transcriptPath)?.transcriptPath
+      const transcriptPath = findWorkbuddyBranchTranscript(branchId, {
+        storedPath,
+        hubSessionId: branchDispatches[0]?.hubSessionId,
+      })
+      if (transcriptPath) {
+        const messages = readWorkbuddyFullTranscript(transcriptPath)
+        if (messages.length > 0) {
+          return sendJson(res, 200, { ok: true, source: 'jsonl', path: transcriptPath, messages })
+        }
+      }
+
+      // Graceful fallback when raw JSONL is unavailable (e.g. DSH or cleaned logs):
+      // reconstruct chronological Q&A from archived dispatches & episodes.
+      const fallback: TranscriptEntry[] = []
+      let seq = 0
+      const chrono = [...branchDispatches].reverse()
+      const branchEpisodes: Episode[] = []
+      for (const [, ep] of store.episodes.entries()) {
+        if (ep.branchSessionId !== branchId) continue
+        if (ep.topicSetId && !wsTsIds.has(ep.topicSetId)) continue
+        branchEpisodes.push(ep)
+      }
+      branchEpisodes.sort((a, b) => (a.timeStart || 0) - (b.timeStart || 0))
+      for (const d of chrono) {
+        if (d.task) {
+          fallback.push({
+            seq: ++seq,
+            role: 'user',
+            timestamp: d.createdAt ? new Date(d.createdAt).toISOString() : undefined,
+            text: d.task,
+          })
+        }
+        if (d.handoff) {
+          fallback.push({
+            seq: ++seq,
+            role: 'assistant',
+            timestamp: d.updatedAt ? new Date(d.updatedAt).toISOString() : undefined,
+            text: d.handoff,
+          })
+        }
+      }
+      for (const ep of branchEpisodes) {
+        const bodyText = ep.result || ep.summary
+        if (bodyText && !fallback.some((m) => m.role === 'assistant' && m.text === bodyText)) {
+          fallback.push({
+            seq: ++seq,
+            role: 'assistant',
+            timestamp: ep.timeEnd ? new Date(ep.timeEnd).toISOString() : undefined,
+            text: bodyText,
+          })
+        }
+      }
+      return sendJson(res, 200, { ok: true, source: 'archived', path: '', messages: fallback })
+    }
+    case 'branch/update': {
+      const branchId = text(body.branchSessionId)
+      if (!branchId) return fail('branchSessionId 不能为空')
+      const newTitle = body.title !== undefined ? text(body.title).slice(0, 80) : undefined
+      const hasTopicSet = body.topicSetId !== undefined
+      const nextTopicSetId = hasTopicSet ? text(body.topicSetId) : undefined
+      if (nextTopicSetId) {
+        const targetTs = store.topicsets.get(nextTopicSetId)
+        if (!targetTs || targetTs.workspaceKey !== ws) return fail('目标话题集不存在')
+      }
+      const wsTsIds = tsIdsOf(store, ws)
+      const now = Date.now()
+      let updatedDispatches = 0
+      let matchedAny = false
+      let fallbackTitle = ''
+      for (const [dispatchId, row] of [...store.dispatches.entries()]) {
+        if (row.branchSessionId !== branchId) continue
+        const wsTags = (row.tags ?? []).filter((t) => t.startsWith('ws:'))
+        const inWs = row.topicSetId
+          ? wsTsIds.has(row.topicSetId)
+          : (wsTags.length === 0 || wsTags.includes('ws:' + ws))
+        if (!inWs) continue
+        matchedAny = true
+        if (!fallbackTitle && row.title) fallbackTitle = row.title
+        await store.dispatches.update(dispatchId, (cur) => ({
+          ...cur,
+          ...(newTitle ? { title: newTitle } : {}),
+          ...(hasTopicSet ? { topicSetId: nextTopicSetId || undefined } : {}),
+          updatedAt: now,
+        }))
+        updatedDispatches++
+      }
+      if (!matchedAny) return fail('当前工作区未找到该分支会话')
+
+      // Sync TopicSet member list (rename existing member or move across sets).
+      for (const [tsId, ts] of [...store.topicsets.entries()]) {
+        if (ts.workspaceKey !== ws) continue
+        const hasMember = ts.members.some((m) => m.sessionId === branchId)
+        if (hasTopicSet && tsId !== nextTopicSetId && hasMember) {
+          await store.topicsets.update(tsId, (cur) => ({
+            ...cur,
+            members: cur.members.filter((m) => m.sessionId !== branchId),
+            updatedAt: now,
+          }))
+        } else if (hasMember && newTitle) {
+          await store.topicsets.update(tsId, (cur) => ({
+            ...cur,
+            members: cur.members.map((m) => (m.sessionId === branchId ? { ...m, title: newTitle } : m)),
+            updatedAt: now,
+          }))
+        }
+      }
+      if (nextTopicSetId) {
+        const target = store.topicsets.get(nextTopicSetId)
+        if (target && !target.members.some((m) => m.sessionId === branchId)) {
+          await store.topicsets.update(nextTopicSetId, (cur) => ({
+            ...cur,
+            members: [...cur.members, {
+              sessionId: branchId,
+              kind: 'fork',
+              title: newTitle || fallbackTitle || '',
+              summary: '',
+              status: 'idle',
+              modelOverridden: false,
+              lastActiveAt: now,
+            }],
+            lastActiveAt: now,
+            updatedAt: now,
+          }))
+        }
+      }
+      if (hasTopicSet) {
+        for (const [epId, ep] of [...store.episodes.entries()]) {
+          if (ep.branchSessionId !== branchId) continue
+          if (ep.topicSetId && !wsTsIds.has(ep.topicSetId)) continue
+          await store.episodes.update(epId, (cur) => ({
+            ...cur,
+            topicSetId: nextTopicSetId || undefined,
+          }))
+        }
+      }
+      logger.info(`supermemory: webui updated branch ${branchId} (${updatedDispatches} dispatches)`)
+      return sendJson(res, 200, { ok: true, updatedDispatches })
+    }
+    case 'branch/delete': {
+      const branchId = text(body.branchSessionId)
+      if (!branchId) return fail('branchSessionId 不能为空')
+      const wsTsIds = tsIdsOf(store, ws)
+      const deletedDispatchIds = new Set<string>()
+      for (const [dispatchId, row] of [...store.dispatches.entries()]) {
+        if (row.branchSessionId !== branchId) continue
+        const wsTags = (row.tags ?? []).filter((t) => t.startsWith('ws:'))
+        const inWs = row.topicSetId
+          ? wsTsIds.has(row.topicSetId)
+          : (wsTags.length === 0 || wsTags.includes('ws:' + ws))
+        if (!inWs) continue
+        await store.dispatches.delete(dispatchId)
+        deletedDispatchIds.add(dispatchId)
+      }
+      if (deletedDispatchIds.size === 0) return fail('当前工作区未找到该分支会话')
+
+      let outbox = 0
+      for (const [outboxId, item] of [...store.outbox.entries()]) {
+        if (!item.dispatchId || !deletedDispatchIds.has(item.dispatchId)) continue
+        await store.outbox.delete(outboxId)
+        outbox++
+      }
+      const now = Date.now()
+      for (const [tsId, ts] of [...store.topicsets.entries()]) {
+        if (ts.workspaceKey !== ws) continue
+        if (!ts.members.some((m) => m.sessionId === branchId)) continue
+        await store.topicsets.update(tsId, (cur) => ({
+          ...cur,
+          members: cur.members.filter((m) => m.sessionId !== branchId),
+          updatedAt: now,
+        }))
+      }
+      logger.info(`supermemory: webui deleted branch ${branchId} (${deletedDispatchIds.size} dispatches, ${outbox} outbox)`)
+      return sendJson(res, 200, { ok: true, dispatches: deletedDispatchIds.size, outbox })
+    }
     case 'topicset/delete': {
       const id = text(body.id)
       const existing = store.topicsets.get(id)
@@ -903,7 +1151,12 @@ function buildState(store: Store, ws: string) {
 
   const dispatches: Array<{ id: string } & Dispatch> = []
   for (const [id, d] of store.dispatches.entries()) {
-    if (d.topicSetId && !tsIds.has(d.topicSetId)) continue
+    if (d.topicSetId) {
+      if (!tsIds.has(d.topicSetId)) continue
+    } else {
+      const wsTags = (d.tags ?? []).filter((t) => t.startsWith('ws:'))
+      if (wsTags.length > 0 && !wsTags.includes('ws:' + ws)) continue
+    }
     dispatches.push({ id, ...d })
   }
   dispatches.sort((a, b) => b.createdAt - a.createdAt)

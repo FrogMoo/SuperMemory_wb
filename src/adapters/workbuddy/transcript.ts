@@ -13,7 +13,9 @@
  * background fact extraction is ever polluted by host system reminders.
  * @module supermemory/adapters/workbuddy/transcript
  */
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { basename, join } from 'node:path'
 import { INJECTION_TITLES, injectionTitle, type InjectionKind } from '../../injection-titles.ts'
 
 const INJECTED_PREFIXES = (Object.keys(INJECTION_TITLES) as InjectionKind[]).map((kind) =>
@@ -30,6 +32,16 @@ export interface TranscriptReadResult {
   messages: TranscriptUserMessage[]
   lastLine: number
   cwd?: string
+}
+
+export interface TranscriptEntry {
+  seq: number
+  role: 'user' | 'assistant' | 'tool' | 'reasoning'
+  kind?: 'call' | 'result'
+  name?: string
+  status?: string
+  timestamp?: string
+  text: string
 }
 
 const USER_QUERY_TAG_RE = /<user_query\b[^>]*>([\s\S]*?)<\/user_query>/gi
@@ -173,5 +185,274 @@ export function readWorkbuddyTranscriptIncremental(
     }
   } catch {
     return { messages: [], lastLine: afterLine }
+  }
+}
+
+const MAX_TOOL_TEXT_CHARS = 8000
+
+function clipToolText(raw: string): string {
+  const s = String(raw ?? '').trim()
+  if (s.length <= MAX_TOOL_TEXT_CHARS) return s
+  return `${s.slice(0, MAX_TOOL_TEXT_CHARS)}\n…（已截断，原文共 ${s.length} 字符）`
+}
+
+function stringifyPayload(raw: unknown): string {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+      try {
+        return JSON.stringify(JSON.parse(trimmed), null, 2)
+      } catch {
+        return trimmed
+      }
+    }
+    return trimmed
+  }
+  if (raw === undefined || raw === null) return ''
+  if (typeof raw === 'object' && !Array.isArray(raw)) {
+    const rec = raw as Record<string, unknown>
+    if (typeof rec.text === 'string' && Object.keys(rec).length <= 2) return rec.text
+  }
+  try {
+    return JSON.stringify(raw, null, 2)
+  } catch {
+    return String(raw)
+  }
+}
+
+function extractPlainBlocks(content: unknown, isUser: boolean): string {
+  if (isUser) return extractTextContent(content)
+  if (typeof content === 'string') return content.trim()
+  if (Array.isArray(content)) {
+    const parts: string[] = []
+    for (const block of content) {
+      if (typeof block === 'string') {
+        if (block.trim()) parts.push(block.trim())
+      } else if (block && typeof block === 'object') {
+        const rec = block as { type?: unknown; text?: unknown }
+        if ((rec.type === 'text' || rec.type === 'output_text' || rec.type === 'input_text' || rec.type === undefined) && typeof rec.text === 'string') {
+          if (rec.text.trim()) parts.push(rec.text.trim())
+        }
+      }
+    }
+    return parts.join('\n').trim()
+  }
+  return ''
+}
+
+function isSafeSessionSegment(value: string): boolean {
+  return Boolean(value) && !value.includes('/') && !value.includes('\\') && !value.includes('..')
+}
+
+function isReadableJsonl(filePath: string | undefined): filePath is string {
+  if (!filePath || !filePath.toLowerCase().endsWith('.jsonl')) return false
+  try {
+    return existsSync(filePath) && statSync(filePath).isFile()
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Locate a WorkBuddy branch/subagent `.jsonl` transcript file on disk.
+ * Checks an explicitly recorded `storedPath` first, then scans
+ * `~/.workbuddy/projects/<proj>/<hubSessionId>/subagents/<branchSessionId>.jsonl`
+ * and `<proj>/* /subagents/<branchSessionId>.jsonl` so already-archived branches
+ * work without backfilling.
+ */
+export function findWorkbuddyBranchTranscript(
+  branchSessionId: string,
+  opts?: { storedPath?: string; hubSessionId?: string; wbHome?: string },
+): string | undefined {
+  if (isReadableJsonl(opts?.storedPath)) {
+    const base = basename(opts.storedPath)
+    if (!branchSessionId || base.includes(branchSessionId) || base.endsWith('.jsonl')) {
+      return opts.storedPath
+    }
+  }
+  const cleanBranch = String(branchSessionId ?? '').trim()
+  if (!isSafeSessionSegment(cleanBranch)) return undefined
+  const targetFile = `${cleanBranch}.jsonl`
+  const wbHome = opts?.wbHome?.trim() || process.env.SUPERMEMORY_WB_HOME?.trim() || join(homedir(), '.workbuddy')
+  const projectsDir = join(wbHome, 'projects')
+  if (!existsSync(projectsDir)) return undefined
+
+  const cleanHub = opts?.hubSessionId?.trim()
+  let projDirs: string[] = []
+  try {
+    projDirs = readdirSync(projectsDir)
+  } catch {
+    return undefined
+  }
+
+  // Fast pass: check direct hub subagents path and top-level project transcript
+  for (const proj of projDirs) {
+    const projPath = join(projectsDir, proj)
+    if (cleanHub && isSafeSessionSegment(cleanHub)) {
+      const direct = join(projPath, cleanHub, 'subagents', targetFile)
+      if (isReadableJsonl(direct)) return direct
+    }
+    const topLevel = join(projPath, targetFile)
+    if (isReadableJsonl(topLevel)) return topLevel
+  }
+
+  // Fallback pass: check all `<proj>/<any-session>/subagents/<branchSessionId>.jsonl`
+  for (const proj of projDirs) {
+    const projPath = join(projectsDir, proj)
+    let sessionDirs: string[] = []
+    try {
+      sessionDirs = readdirSync(projPath)
+    } catch {
+      continue
+    }
+    for (const sess of sessionDirs) {
+      const candidate = join(projPath, sess, 'subagents', targetFile)
+      if (isReadableJsonl(candidate)) return candidate
+    }
+  }
+  return undefined
+}
+
+/**
+ * Parse a WorkBuddy session/subagent `.jsonl` transcript into a full
+ * chronological conversation timeline (user, assistant, tool calls/results,
+ * non-empty reasoning). Never throws.
+ */
+export function readWorkbuddyFullTranscript(filePath: string): TranscriptEntry[] {
+  if (!isReadableJsonl(filePath)) return []
+  try {
+    const raw = readFileSync(filePath, 'utf8')
+    const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0)
+    const entries: TranscriptEntry[] = []
+    let seq = 0
+
+    for (const line of lines) {
+      let obj: unknown
+      try {
+        obj = JSON.parse(line)
+      } catch {
+        continue
+      }
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) continue
+      const rec = obj as Record<string, unknown>
+      const type = typeof rec.type === 'string' ? rec.type.toLowerCase() : ''
+      const ts = typeof rec.timestamp === 'string' || typeof rec.timestamp === 'number'
+        ? String(rec.timestamp)
+        : undefined
+
+      if (type === 'session-meta') continue
+
+      if (type === 'function_call') {
+        const name = typeof rec.name === 'string' ? rec.name : 'tool'
+        const text = clipToolText(stringifyPayload(rec.arguments))
+        entries.push({ seq: ++seq, role: 'tool', kind: 'call', name, ...(ts ? { timestamp: ts } : {}), text })
+        continue
+      }
+
+      if (type === 'function_call_result') {
+        const name = typeof rec.name === 'string' ? rec.name : 'tool'
+        const status = typeof rec.status === 'string' ? rec.status : undefined
+        const text = clipToolText(stringifyPayload(rec.output))
+        entries.push({
+          seq: ++seq,
+          role: 'tool',
+          kind: 'result',
+          name,
+          ...(status ? { status } : {}),
+          ...(ts ? { timestamp: ts } : {}),
+          text,
+        })
+        continue
+      }
+
+      if (type === 'reasoning') {
+        const text = extractPlainBlocks(rec.content ?? rec.rawContent, false)
+        if (text) {
+          entries.push({ seq: ++seq, role: 'reasoning', ...(ts ? { timestamp: ts } : {}), text })
+        }
+        continue
+      }
+
+      const msg = rec.message && typeof rec.message === 'object'
+        ? (rec.message as Record<string, unknown>)
+        : undefined
+      const role = String(rec.role ?? msg?.role ?? '').toLowerCase()
+      const content = rec.content !== undefined ? rec.content : msg?.content
+
+      if (role === 'user' || type === 'user') {
+        // Handle Anthropic-style tool_result arrays inside role=user
+        if (Array.isArray(content)) {
+          const toolResults = content.filter(
+            (b) => b && typeof b === 'object' && (b as { type?: unknown }).type === 'tool_result',
+          ) as Array<Record<string, unknown>>
+          if (toolResults.length > 0 && toolResults.length === content.length) {
+            for (const tr of toolResults) {
+              const text = clipToolText(stringifyPayload(tr.content ?? tr.output))
+              if (text) {
+                entries.push({
+                  seq: ++seq,
+                  role: 'tool',
+                  kind: 'result',
+                  name: typeof tr.name === 'string' ? tr.name : 'tool_result',
+                  ...(tr.is_error ? { status: 'error' } : {}),
+                  ...(ts ? { timestamp: ts } : {}),
+                  text,
+                })
+              }
+            }
+            continue
+          }
+        }
+        const text = extractPlainBlocks(content, true)
+        if (text) {
+          entries.push({ seq: ++seq, role: 'user', ...(ts ? { timestamp: ts } : {}), text })
+        }
+        continue
+      }
+
+      if (role === 'assistant' || type === 'assistant') {
+        if (Array.isArray(content)) {
+          const textParts: string[] = []
+          for (const block of content) {
+            if (!block || typeof block !== 'object') {
+              if (typeof block === 'string' && block.trim()) textParts.push(block.trim())
+              continue
+            }
+            const b = block as Record<string, unknown>
+            const bt = String(b.type ?? '').toLowerCase()
+            if (bt === 'tool_use') {
+              if (textParts.length > 0) {
+                entries.push({ seq: ++seq, role: 'assistant', ...(ts ? { timestamp: ts } : {}), text: textParts.join('\n') })
+                textParts.length = 0
+              }
+              entries.push({
+                seq: ++seq,
+                role: 'tool',
+                kind: 'call',
+                name: typeof b.name === 'string' ? b.name : 'tool',
+                ...(ts ? { timestamp: ts } : {}),
+                text: clipToolText(stringifyPayload(b.input)),
+              })
+            } else if (bt === 'thinking' && typeof b.thinking === 'string' && b.thinking.trim()) {
+              entries.push({ seq: ++seq, role: 'reasoning', ...(ts ? { timestamp: ts } : {}), text: b.thinking.trim() })
+            } else if (typeof b.text === 'string' && b.text.trim()) {
+              textParts.push(b.text.trim())
+            }
+          }
+          if (textParts.length > 0) {
+            entries.push({ seq: ++seq, role: 'assistant', ...(ts ? { timestamp: ts } : {}), text: textParts.join('\n') })
+          }
+        } else {
+          const text = extractPlainBlocks(content, false)
+          if (text) {
+            entries.push({ seq: ++seq, role: 'assistant', ...(ts ? { timestamp: ts } : {}), text })
+          }
+        }
+      }
+    }
+
+    return entries
+  } catch {
+    return []
   }
 }

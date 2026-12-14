@@ -7,9 +7,9 @@
  * custom deployments.
  * @module supermemory/adapters/workbuddy/config
  */
-import { existsSync, readFileSync, realpathSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import type { RepeatConfig } from '../../inrequest.ts'
 import type { RetrievalProfile, RerankPolicy } from '../../retrieval-plan.ts'
 import type { TopicPolicyMode } from '../../topicset-plan.ts'
@@ -208,4 +208,180 @@ export function loadWorkbuddyConfig(): WorkbuddyConfig {
       model: user.llm?.model ?? '',
     },
   }
+}
+
+export function serializeWorkbuddySettings(config: WorkbuddyConfig): Record<string, unknown> {
+  return {
+    configPath: config.configPath,
+    storePath: config.storePath,
+    guard: {
+      hubReadonly: config.guard.hubReadonly,
+    },
+    recall: {
+      profile: config.recall.profile,
+      maxItems: config.recall.maxItems,
+      maxChars: config.recall.maxChars,
+      repeatEnabled: config.recall.repeat.enabled,
+      capabilityIndexEnabled: config.recall.capabilityIndex.enabled,
+    },
+    route: {
+      enabled: config.route.enabled,
+      hint: config.route.hint,
+      driftTurns: config.route.driftTurns,
+    },
+    maintenance: {
+      enabled: config.maintenance.enabled,
+    },
+    daemon: {
+      port: config.daemon.port,
+      idleExitMinutes: Math.round(config.daemon.idleExitMs / 60000),
+    },
+    ui: {
+      enabled: config.ui.enabled,
+      token: config.ui.token,
+    },
+    llm: {
+      enabled: config.llm.enabled,
+      baseUrl: config.llm.baseUrl,
+      model: config.llm.model,
+      hasApiKey: Boolean(config.llm.apiKey),
+    },
+  }
+}
+
+export function updateWorkbuddySettings(
+  config: WorkbuddyConfig,
+  raw: Record<string, unknown>,
+): { settings: Record<string, unknown>; restartRequired: boolean } {
+  let existing: Record<string, unknown> = {}
+  if (existsSync(config.configPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(config.configPath, 'utf8'))
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        existing = parsed as Record<string, unknown>
+      }
+    } catch { /* overwrite malformed config */ }
+  }
+
+  let restartRequired = false
+  const prevPort = config.daemon.port
+  const prevIdle = config.daemon.idleExitMs
+  const prevToken = config.ui.token
+
+  const guardIn = (raw.guard && typeof raw.guard === 'object' ? raw.guard : {}) as Record<string, unknown>
+  if (typeof guardIn.hubReadonly === 'boolean') {
+    config.guard.hubReadonly = guardIn.hubReadonly
+  }
+
+  const recallIn = (raw.recall && typeof raw.recall === 'object' ? raw.recall : {}) as Record<string, unknown>
+  if (recallIn.profile === 'balanced' || recallIn.profile === 'strict' || recallIn.profile === 'legacy') {
+    config.recall.profile = recallIn.profile
+  }
+  if (typeof recallIn.maxItems === 'number' && Number.isFinite(recallIn.maxItems)) {
+    config.recall.maxItems = Math.max(1, Math.min(20, Math.round(recallIn.maxItems)))
+  }
+  if (typeof recallIn.maxChars === 'number' && Number.isFinite(recallIn.maxChars)) {
+    config.recall.maxChars = Math.max(400, Math.min(12000, Math.round(recallIn.maxChars)))
+  }
+  if (typeof recallIn.repeatEnabled === 'boolean') {
+    config.recall.repeat.enabled = recallIn.repeatEnabled
+  }
+  if (typeof recallIn.capabilityIndexEnabled === 'boolean') {
+    config.recall.capabilityIndex.enabled = recallIn.capabilityIndexEnabled
+  }
+
+  const routeIn = (raw.route && typeof raw.route === 'object' ? raw.route : {}) as Record<string, unknown>
+  if (typeof routeIn.enabled === 'boolean') config.route.enabled = routeIn.enabled
+  if (typeof routeIn.hint === 'boolean') config.route.hint = routeIn.hint
+  if (typeof routeIn.driftTurns === 'number' && Number.isFinite(routeIn.driftTurns)) {
+    config.route.driftTurns = Math.max(1, Math.min(20, Math.round(routeIn.driftTurns)))
+  }
+
+  const maintIn = (raw.maintenance && typeof raw.maintenance === 'object' ? raw.maintenance : {}) as Record<string, unknown>
+  if (typeof maintIn.enabled === 'boolean') config.maintenance.enabled = maintIn.enabled
+
+  const daemonIn = (raw.daemon && typeof raw.daemon === 'object' ? raw.daemon : {}) as Record<string, unknown>
+  if (typeof daemonIn.port === 'number' && Number.isFinite(daemonIn.port)) {
+    const p = Math.round(daemonIn.port)
+    config.daemon.port = p === 0 || (p >= 1024 && p <= 65535) ? p : config.daemon.port
+  }
+  if (typeof daemonIn.idleExitMinutes === 'number' && Number.isFinite(daemonIn.idleExitMinutes)) {
+    const mins = Math.max(0, Math.min(1440, Math.round(daemonIn.idleExitMinutes)))
+    config.daemon.idleExitMs = mins * 60000
+  }
+
+  const uiIn = (raw.ui && typeof raw.ui === 'object' ? raw.ui : {}) as Record<string, unknown>
+  if (typeof uiIn.token === 'string') {
+    config.ui.token = uiIn.token.trim().slice(0, 128)
+  }
+
+  const llmIn = (raw.llm && typeof raw.llm === 'object' ? raw.llm : {}) as Record<string, unknown>
+  if (typeof llmIn.enabled === 'boolean') config.llm.enabled = llmIn.enabled
+  if (typeof llmIn.baseUrl === 'string') config.llm.baseUrl = llmIn.baseUrl.trim().slice(0, 300)
+  if (typeof llmIn.model === 'string') config.llm.model = llmIn.model.trim().slice(0, 120)
+  if (typeof llmIn.apiKey === 'string' && llmIn.apiKey.trim()) {
+    config.llm.apiKey = llmIn.apiKey.trim().slice(0, 300)
+  } else if (llmIn.clearApiKey === true) {
+    config.llm.apiKey = ''
+  }
+
+  if (config.daemon.port !== prevPort || config.daemon.idleExitMs !== prevIdle || config.ui.token !== prevToken) {
+    restartRequired = true
+  }
+
+  const merged: Record<string, unknown> = {
+    ...existing,
+    guard: {
+      ...(existing.guard && typeof existing.guard === 'object' ? existing.guard as Record<string, unknown> : {}),
+      hubReadonly: config.guard.hubReadonly,
+    },
+    recall: {
+      ...(existing.recall && typeof existing.recall === 'object' ? existing.recall as Record<string, unknown> : {}),
+      profile: config.recall.profile,
+      maxItems: config.recall.maxItems,
+      maxChars: config.recall.maxChars,
+      repeat: {
+        ...((existing.recall as Record<string, unknown> | undefined)?.repeat as Record<string, unknown> | undefined ?? {}),
+        enabled: config.recall.repeat.enabled,
+      },
+      capabilityIndex: {
+        ...((existing.recall as Record<string, unknown> | undefined)?.capabilityIndex as Record<string, unknown> | undefined ?? {}),
+        enabled: config.recall.capabilityIndex.enabled,
+      },
+    },
+    route: {
+      ...(existing.route && typeof existing.route === 'object' ? existing.route as Record<string, unknown> : {}),
+      enabled: config.route.enabled,
+      hint: config.route.hint,
+      driftTurns: config.route.driftTurns,
+    },
+    maintenance: {
+      ...(existing.maintenance && typeof existing.maintenance === 'object' ? existing.maintenance as Record<string, unknown> : {}),
+      enabled: config.maintenance.enabled,
+    },
+    daemon: {
+      ...(existing.daemon && typeof existing.daemon === 'object' ? existing.daemon as Record<string, unknown> : {}),
+      port: config.daemon.port,
+      idleExitMs: config.daemon.idleExitMs,
+    },
+    ui: {
+      ...(existing.ui && typeof existing.ui === 'object' ? existing.ui as Record<string, unknown> : {}),
+      enabled: config.ui.enabled,
+      token: config.ui.token,
+    },
+    llm: {
+      ...(existing.llm && typeof existing.llm === 'object' ? existing.llm as Record<string, unknown> : {}),
+      enabled: config.llm.enabled,
+      baseUrl: config.llm.baseUrl,
+      model: config.llm.model,
+      apiKey: config.llm.apiKey,
+    },
+  }
+
+  mkdirSync(dirname(config.configPath), { recursive: true })
+  const tmp = `${config.configPath}.tmp-${process.pid}-${Date.now().toString(36)}`
+  writeFileSync(tmp, JSON.stringify(merged, null, 2) + '\n', 'utf8')
+  renameSync(tmp, config.configPath)
+
+  return { settings: serializeWorkbuddySettings(config), restartRequired }
 }

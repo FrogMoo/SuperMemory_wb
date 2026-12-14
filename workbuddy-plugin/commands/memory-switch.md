@@ -1,5 +1,5 @@
 ---
-description: 显式切换或取消当前会话的激活话题集（支持名称或 off 取消）
+description: 切换或关闭当前话题集
 argument-hint: "<话题集名称 | off>"
 ---
 

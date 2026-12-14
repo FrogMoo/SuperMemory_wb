@@ -33,4 +33,4 @@ description: SuperMemory 跨会话记忆、话题集、统一能力与子代理�
 
 ## 6. 话题集、状态、导出与管理台
 - 不要在普通对话中自行切换话题集；仅在用户显式 `@话题集名`、`/memory-switch` 或要求切换时调用 `memory_topicsets`；
-- 状态总览：`memory_status`（`/memory-status`）· 话题集体检：`memory_doctor`（`/memory-doctor`）· 整理：`memory_organize`（`/memory-organize`）· 文件地图：`memory_scan` · 导出：`memory_export`（`/memory-export`）· 可视化管理台：`memory_ui`（`/memory-ui`）。
+- 状态总览：`memory_status`（`/memory-status`）· 话题集体检：`memory_doctor`（`/memory-doctor`）· 合并治理：`memory_merge`（`/memory-merge`）· 梗概更新：`memory_wrap`（`/memory-wrap`）· 需求清单：`memory_reqs`（`/memory-reqs`）· 整理：`memory_organize`（`/memory-organize`）· 文件地图：`memory_scan` · 导出：`memory_export`（`/memory-export`）· 可视化管理台：`memory_ui`（`/memory-ui`）。
