@@ -61,8 +61,8 @@ function parseArgs(argv) {
     else if (arg === '--keep-log') clearLog = false
     else if (arg === '--include-extended') includeExtended = true
   }
-  if (!['both', 'plugin', 'settings', 'project'].includes(mode)) {
-    throw new Error(`Unsupported --mode=${mode}. Expected: both | plugin | settings | project`)
+  if (!['both', 'plugin', 'settings', 'project', 'mcp', 'plugin-mcp'].includes(mode)) {
+    throw new Error(`Unsupported --mode=${mode}. Expected: both | plugin | settings | project | mcp | plugin-mcp`)
   }
   const events = includeExtended ? [...CONFIRMED_EVENTS, ...EXTENDED_EVENTS] : CONFIRMED_EVENTS
   return { mode, projectDir, clearLog, events }
@@ -108,28 +108,37 @@ function makeHooksObject(cmdPrefix, sourceMode, events) {
   return hooks
 }
 
-function installPlugin(events) {
+function installPlugin(events, { withHooks = true, withSkill = true } = {}) {
   mkdirSync(join(PLUGIN_INSTALL_DIR, '.codebuddy-plugin'), { recursive: true })
-  mkdirSync(join(PLUGIN_INSTALL_DIR, 'hooks'), { recursive: true })
-  mkdirSync(join(PLUGIN_INSTALL_DIR, 'skills', 'sm-probe'), { recursive: true })
+  if (withHooks) mkdirSync(join(PLUGIN_INSTALL_DIR, 'hooks'), { recursive: true })
+  if (withSkill) mkdirSync(join(PLUGIN_INSTALL_DIR, 'skills', 'sm-probe'), { recursive: true })
 
-  copyFileSync(join(__dirname, 'probe-hook.mjs'), join(PLUGIN_INSTALL_DIR, 'probe-hook.mjs'))
+  if (withHooks) copyFileSync(join(__dirname, 'probe-hook.mjs'), join(PLUGIN_INSTALL_DIR, 'probe-hook.mjs'))
   copyFileSync(join(__dirname, 'probe-mcp.mjs'), join(PLUGIN_INSTALL_DIR, 'probe-mcp.mjs'))
 
-  writeJson(join(PLUGIN_INSTALL_DIR, '.codebuddy-plugin', 'plugin.json'), {
+  const manifest = {
     name: PLUGIN_NAME,
     version: PLUGIN_VERSION,
     description: 'SuperMemory WorkBuddy Hook & MCP 能力探针（临时测试用，可一键卸载）',
     author: { name: 'SuperMemory Probe' },
     license: 'MIT',
-    hooks: './hooks/hooks.json',
-    skills: ['./skills/sm-probe'],
-  })
+    ...(withHooks ? { hooks: './hooks/hooks.json' } : {}),
+    ...(withSkill ? { skills: ['./skills/sm-probe'] } : {}),
+    mcpServers: {
+      'sm-hook-probe': {
+        command: 'node',
+        args: ['${CODEBUDDY_PLUGIN_ROOT}/probe-mcp.mjs'],
+      },
+    },
+  }
+  writeJson(join(PLUGIN_INSTALL_DIR, '.codebuddy-plugin', 'plugin.json'), manifest)
 
-  writeJson(join(PLUGIN_INSTALL_DIR, 'hooks', 'hooks.json'), {
-    description: 'SuperMemory WorkBuddy Hook capability probe',
-    hooks: makeHooksObject('node "${CODEBUDDY_PLUGIN_ROOT}/probe-hook.mjs"', 'plugin', events),
-  })
+  if (withHooks) {
+    writeJson(join(PLUGIN_INSTALL_DIR, 'hooks', 'hooks.json'), {
+      description: 'SuperMemory WorkBuddy Hook capability probe',
+      hooks: makeHooksObject('node "${CODEBUDDY_PLUGIN_ROOT}/probe-hook.mjs"', 'plugin', events),
+    })
+  }
 
   writeJson(join(PLUGIN_INSTALL_DIR, '.mcp.json'), {
     mcpServers: {
@@ -140,24 +149,26 @@ function installPlugin(events) {
     },
   })
 
-  writeFileSync(
-    join(PLUGIN_INSTALL_DIR, 'skills', 'sm-probe', 'SKILL.md'),
-    [
-      '---',
-      'name: sm-probe',
-      'description: SuperMemory WorkBuddy 能力探针技能。当用户消息包含 SM_PROBE 时启用。',
-      '---',
-      '',
-      '# SuperMemory WorkBuddy Probe Skill',
-      '',
-      '当用户发送包含 `SM_PROBE` 的探针测试指令时：',
-      '1. 请报告本技能已加载，暗号为 `WB-PROBE-SKILL-OK`。',
-      '2. 如工具列表存在 `sm_probe_ping`（或带前缀的同名 MCP 工具），请调用一次并报告返回的 `WB-PROBE-MCP-OK`。',
-      '3. 把上下文中看到的所有 `[SM-PROBE:...]` 暗号逐条原样列给用户。',
-      '',
-    ].join('\n'),
-    'utf8',
-  )
+  if (withSkill) {
+    writeFileSync(
+      join(PLUGIN_INSTALL_DIR, 'skills', 'sm-probe', 'SKILL.md'),
+      [
+        '---',
+        'name: sm-probe',
+        'description: SuperMemory WorkBuddy 能力探针技能。当用户消息包含 SM_PROBE 时启用。',
+        '---',
+        '',
+        '# SuperMemory WorkBuddy Probe Skill',
+        '',
+        '当用户发送包含 `SM_PROBE` 的探针测试指令时：',
+        '1. 请报告本技能已加载，暗号为 `WB-PROBE-SKILL-OK`。',
+        '2. 如工具列表存在 `sm_probe_ping`（或带前缀的同名 MCP 工具），请调用一次并报告返回的 `WB-PROBE-MCP-OK`。',
+        '3. 把上下文中看到的所有 `[SM-PROBE:...]` 暗号逐条原样列给用户。',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+  }
 
   const installedFile = join(WB_HOME, 'plugins', 'installed_plugins.json')
   backupOnce(installedFile, 'installed_plugins.json')
@@ -198,6 +209,20 @@ function mergeProbeHooksIntoSettings(settingsFile, sourceMode, backupName, event
   writeJson(settingsFile, settings)
 }
 
+function installUserMcp() {
+  const mcpFile = join(WB_HOME, 'mcp.json')
+  backupOnce(mcpFile, 'mcp.json')
+  const data = readJson(mcpFile, { mcpServers: {} })
+  if (!data.mcpServers || typeof data.mcpServers !== 'object') data.mcpServers = {}
+  const mcpScript = join(__dirname, 'probe-mcp.mjs').replace(/\\/g, '/')
+  data.mcpServers['sm-hook-probe'] = {
+    command: process.execPath,
+    args: [mcpScript],
+  }
+  writeJson(mcpFile, data)
+  return mcpFile
+}
+
 function main() {
   const { mode, projectDir, clearLog, events } = parseArgs(process.argv.slice(2))
   mkdirSync(PROBE_DIR, { recursive: true })
@@ -214,9 +239,17 @@ function main() {
     installPlugin(events)
     installedModes.push(`plugin (${PLUGIN_KEY} -> ${PLUGIN_INSTALL_DIR})`)
   }
+  if (mode === 'plugin-mcp') {
+    installPlugin(events, { withHooks: false, withSkill: false })
+    installedModes.push(`plugin-mcp (${PLUGIN_KEY} with inline mcpServers -> ${PLUGIN_INSTALL_DIR})`)
+  }
   if (mode === 'both' || mode === 'settings') {
     mergeProbeHooksIntoSettings(join(WB_HOME, 'settings.json'), 'settings', 'settings.json', events)
     installedModes.push(`settings (${join(WB_HOME, 'settings.json')})`)
+  }
+  if (mode === 'mcp') {
+    const mcpFile = installUserMcp()
+    installedModes.push(`mcp (${mcpFile} -> sm-hook-probe)`)
   }
   if (mode === 'project') {
     const target = resolve(projectDir || process.cwd())

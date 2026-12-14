@@ -41,6 +41,12 @@ release/*.zip
 release/*.tgz
 release/*.tar.gz
 
+# WorkBuddy plugin assembled build output & runtime state
+dist/
+.workbuddy/capabilities/
+.workbuddy/capabilities-archive/
+.workbuddy/memory/
+
 # npm 凭据：含 //registry.npmjs.org/:_authToken，禁止入库
 .npmrc
 .npmrc.*

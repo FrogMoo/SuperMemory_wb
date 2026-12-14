@@ -104,6 +104,89 @@ type Carrier =
   | { kind: 'host-webServer'; port: () => number; register: (handler: RouteHandler) => () => void }
   | { kind: 'own-http'; port: () => number; register: (handler: RouteHandler) => () => void; close: () => void }
 
+export interface StandaloneWebui {
+  readonly prefix: string
+  readonly handle: WebuiHandle
+  readonly router: RouteHandler
+  dispose(): void
+}
+
+/**
+ * Mount the Web management console onto an external HTTP server (e.g. the
+ * WorkBuddy Local Daemon) without requiring a DSH Cordis `Context`.
+ * Registers the same `getWebui()` live handle so `memory_ui` works unchanged.
+ */
+export function createStandaloneWebui(
+  store: Store,
+  config: Omit<WebuiConfig, 'carrier'> & { staticDir?: string },
+  getPort: () => number,
+  logger: Logger,
+): StandaloneWebui {
+  const collectionPolicy: CollectionWritePolicy = collectionWritePolicy(config.collectionProfile)
+  const token = config.token === 'off' ? '' : (config.token || randomUUID())
+  const staticDir = config.staticDir ?? resolveStaticDir()
+
+  const router: RouteHandler = async (req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+    const sub = url.pathname === PREFIX ? '/' : (url.pathname.startsWith(PREFIX) ? url.pathname.slice(PREFIX.length) : undefined)
+    const head = req.method === 'HEAD'
+    const authorized = !token || req.headers['x-sm-key'] === token || url.searchParams.get('k') === token
+    if (req.method === 'OPTIONS') return sendCors(res)
+    try {
+      if (sub === undefined) return sendJson(res, 404, { ok: false, error: 'not found' }, head)
+      if (sub.startsWith('/api/')) {
+        if (!authorized) {
+          return sendJson(res, 401, { ok: false, error: 'unauthorized — reopen the console via memory_ui' }, head)
+        }
+        const route = sub.slice('/api/'.length)
+        const readOnly = route === 'workspaces' || route === 'state'
+        let body: Json
+        if (req.method === 'POST') {
+          try {
+            body = await readJsonBody(req)
+          } catch (bodyError) {
+            const message = bodyError instanceof Error ? bodyError.message : String(bodyError)
+            return sendJson(res, message.includes('too large') ? 413 : 400, { ok: false, error: message }, head)
+          }
+        } else if (req.method === 'GET' && readOnly) body = Object.fromEntries(url.searchParams.entries())
+        else return sendJson(res, 405, { ok: false, error: readOnly ? 'GET or POST required' : 'POST required' }, head)
+        return await handleApi(res, route, body, store, logger, undefined, collectionPolicy)
+      }
+      if (req.method !== 'GET' && !head) return sendJson(res, 405, { ok: false, error: 'GET required' }, head)
+      return await serveStatic(res, sub, head, staticDir, authorized ? token : '')
+    } catch (error) {
+      logger.warn(`supermemory: web console request failed: ${String(error).slice(0, 200)}`)
+      return sendJson(res, 500, { ok: false, error: 'internal error' }, head)
+    }
+  }
+
+  const base = () => `http://127.0.0.1:${getPort()}${PREFIX}/`
+  const handle: WebuiHandle = {
+    enabled: config.enabled,
+    get port() { return getPort() },
+    url: (sessionId, workspaceKey) => {
+      if (!config.enabled) return ''
+      const params = new URLSearchParams()
+      if (token) params.set('k', token)
+      if (sessionId) params.set('session', sessionId)
+      if (workspaceKey) params.set('ws', workspaceKey)
+      const query = params.toString()
+      return query ? `${base()}?${query}` : base()
+    },
+  }
+
+  if (config.enabled) active = handle
+
+  return {
+    prefix: PREFIX,
+    handle,
+    router,
+    dispose: () => {
+      if (active === handle) active = undefined
+    },
+  }
+}
+
 /** Attach the console; returns the effect disposer. */
 export function attachWebui(ctx: Context, store: Store | undefined, config: WebuiConfig, logger: Logger): () => void {
   if (!config.enabled || !store) return () => {}
@@ -644,7 +727,6 @@ async function handleApi(
     }
     // ---- R22 能力（capability）：注册 / 一键执行 / 启用停用 / 删除 ----
     case 'tool/register': {
-      if (!ctx) return fail('宿主上下文不可用，无法注册能力。')
       const result = await registerCapability(ctx, store, {
         name: text(body.name),
         title: text(body.title) || undefined,
@@ -678,7 +760,6 @@ async function handleApi(
       return sendJson(res, 200, { ok: true, ...result })
     }
     case 'tool/enable-entry': {
-      if (!ctx) return fail('宿主上下文不可用，无法启用执行。')
       const id = text(body.id)
       const existing = store.toolMemory.get(id)
       if (!existing) return fail('能力不存在')
@@ -688,7 +769,6 @@ async function handleApi(
       return sendJson(res, 200, { ok: true, message: result.message })
     }
     case 'proposal/accept': {
-      if (!ctx) return fail('宿主上下文不可用，无法接受提案。')
       const id = text(body.id)
       const existing = store.toolMemory.get(id)
       if (!existing) return fail('提案不存在')
@@ -707,7 +787,6 @@ async function handleApi(
       return sendJson(res, 200, { ok: true, message: result.message })
     }
     case 'tool/status': {
-      if (!ctx) return fail('宿主上下文不可用，无法修改工具状态。')
       const id = text(body.id)
       const status = body.status === 'active' || body.status === 'retired' ? body.status : undefined
       if (!status) return fail('status 必须是 active 或 retired')
@@ -720,7 +799,6 @@ async function handleApi(
       return sendJson(res, 200, { ok: true, message: result.message })
     }
     case 'tool/delete': {
-      if (!ctx) return fail('宿主上下文不可用，无法删除工具。')
       const id = text(body.id)
       const existing = store.toolMemory.get(id)
       if (!existing) return fail('能力不存在')

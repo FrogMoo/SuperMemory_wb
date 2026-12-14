@@ -195,7 +195,28 @@ pnpm install:dsh        # 等价于 node scripts/install-into-dsh.mjs
 - 常规：插件页（`plugin_manager`）禁用 → 启用；
 - 开发期：`scripts/dev-load.sh` 武装带时间戳的 `lib/dev-<stamp>.js`——ESM 按 URL 缓存，同 URL 重建不生效，必须换 URL 或让基础包入口重新导入。
 
-## 6. Git 同步流程概要
+## 6. WorkBuddy 桌面端支持（`v5.7.7` / `v5.13.1` 实测通过）
+
+本仓库在同一套核心领域引擎（记忆、R63 两级检索、话题集治理 D1–D7、统一能力与独立 Web 管理台）之上，提供**零 `node_modules` 自包含 WorkBuddy 插件产物**（`dist/workbuddy-plugin/`），并与 DSH 插件完全隔离、零回归。
+
+- **架构形态**：单主本地守护进程（Local Daemon，单端口同时承载 `/bridge/*` 与独立 Web 管理台 `/supermemory/*`）+ `.codebuddy-plugin/plugin.json` 内联 stdio `mcpServers` + fail-open Hook CLI（`lib/hook-cli.js`）+ 独立 19 表 zod v2 存储（默认 `~/.workbuddy/supermemory/store.json`，可通过 `SUPERMEMORY_STORE_PATH` 覆写）。
+- **核心能力清单**：
+  - **14 个 MCP 工具**：`memory_remember` · `memory_recall` · `memory_history` · `memory_topicsets` · `memory_new_topicset` · `memory_scan` · `memory_export` · `memory_ui` · `memory_status` · `memory_doctor` · `memory_organize` · `memory_toolize` · `sm_cap_doc` · `sm_cap_run`；
+  - **7 个生命周期 Hooks**（`hooks/hooks.json`）：`SessionStart`（记忆约定）· `UserPromptSubmit`（R63 首轮召回 + D1–D7 话题集路由 + `[supermemory-相关能力]` 索引卡，共享预算，自动剥离 `<system-reminder>` 与 Windows 盘符大小写归一化）· `PostToolUse`（过程内再召回 + 去重）· `PreToolUse`（可选中枢只读护栏，默认 `guard.hubReadonly=false`）· `SubagentStop`（子代理结果与交接摘要自动归档）· `Stop` / `SessionEnd`（增量 JSONL 后台事实/需求抽取）；
+  - **7 个斜杠命令**（`commands/`）：`/memory-status` · `/memory-switch` · `/memory-doctor` · `/memory-ui` · `/memory-export` · `/memory-organize` · `/memory-tools`；
+  - **2 个原生子代理**（`agents/`）：`sm-executor`（执行）与 `sm-reviewer`（只读审阅/调研）；
+  - **统一能力知识面**：落盘 `<仓库>/.workbuddy/capabilities/<name>.md`，`sm_cap_run` 默认预演、写操作须显式 `confirm=true`。
+
+```bash
+pnpm build:workbuddy          # 构建并组装 dist/workbuddy-plugin/（零 node_modules）
+pnpm smoke:workbuddy          # 运行 16 项 WorkBuddy 端到端冒烟
+pnpm install:workbuddy        # 一键安装/升级到本机 WorkBuddy 桌面端（--uninstall 可卸载）
+pnpm sync:workbuddy-store     # DSH <-> WorkBuddy 记忆库同步预演（加 --apply 写入，--reverse 反向）
+```
+
+详细安装、可选配置（`~/.workbuddy/supermemory/config.json`）与数据迁移说明见 [INSTALL.md](INSTALL.md)。
+
+## 7. Git 同步流程概要
 
 仓库配了**双远程推送**（详见 [docs/git-sync.md](docs/git-sync.md)）：
 
@@ -217,7 +238,7 @@ pnpm git:sync             # 工作区检查 → fetch → rebase（behind>0 时�
 - **凭据**：走仓库本地 Git Credential Manager（Windows 凭据存储），脚本不读写 `~/.git-credentials`；
 - **安全约束**：工作区脏拒绝执行（不 stash 不自动提交）、rebase 冲突自动 abort、push 失败原样退出不重试、**绝不 force push**。
 
-## 7. 文档索引
+## 8. 文档索引
 
 - **架构与设计**：
   - [docs/architecture.md](docs/architecture.md) —— v1.8.0 总体分层架构、19 表存储模型、子域目录说明与 6 张核心流程图；

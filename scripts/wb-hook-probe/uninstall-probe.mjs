@@ -62,6 +62,17 @@ function stripProbeFromInstalledPlugins(installedFile) {
   return false
 }
 
+function stripProbeFromMcp(mcpFile) {
+  if (!existsSync(mcpFile)) return false
+  const data = JSON.parse(readFileSync(mcpFile, 'utf8'))
+  if (data.mcpServers && Object.prototype.hasOwnProperty.call(data.mcpServers, 'sm-hook-probe')) {
+    delete data.mcpServers['sm-hook-probe']
+    writeFileSync(mcpFile, JSON.stringify(data, null, 2) + '\n', 'utf8')
+    return true
+  }
+  return false
+}
+
 function main() {
   const actions = []
 
@@ -73,6 +84,9 @@ function main() {
 
   if (stripProbeFromSettings(join(WB_HOME, 'settings.json'))) {
     actions.push('已从 ~/.workbuddy/settings.json 清除探针 hooks 与 enabledPlugins')
+  }
+  if (stripProbeFromMcp(join(WB_HOME, 'mcp.json'))) {
+    actions.push('已从 ~/.workbuddy/mcp.json 移除 sm-hook-probe')
   }
   if (stripProbeFromInstalledPlugins(join(WB_HOME, 'plugins', 'installed_plugins.json'))) {
     actions.push('已从 ~/.workbuddy/plugins/installed_plugins.json 移除 sm-hook-probe@local-probe')

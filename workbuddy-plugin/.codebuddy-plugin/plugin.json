@@ -1,0 +1,33 @@
+{
+  "name": "supermemory",
+  "version": "1.8.0",
+  "description": "SuperMemory — 跨会话记忆与话题集管理插件：结论性事实记忆、版本溯源、两级去偏检索（R63）、话题集治理与本地 Web 管理台。",
+  "author": {
+    "name": "FrogMoo"
+  },
+  "license": "MIT",
+  "keywords": [
+    "memory",
+    "supermemory",
+    "knowledge",
+    "topicset",
+    "recall"
+  ],
+  "hooks": "./hooks/hooks.json",
+  "commands": "./commands",
+  "skills": [
+    "./skills/supermemory"
+  ],
+  "agents": [
+    "./agents/sm-executor.md",
+    "./agents/sm-reviewer.md"
+  ],
+  "mcpServers": {
+    "supermemory": {
+      "command": "node",
+      "args": [
+        "${CODEBUDDY_PLUGIN_ROOT}/lib/mcp-server.js"
+      ]
+    }
+  }
+}

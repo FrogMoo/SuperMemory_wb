@@ -95,23 +95,38 @@ export function resolveSkillRoot(cwd?: string, dshHome?: string): SkillRootInfo 
   }
 }
 
+/** Host directory convention (defaults to DSH `.dsh`; overridden by WorkBuddy adapter to `.workbuddy`). */
+let capabilityHostDirName = '.dsh'
+let capabilityHostHomeOverride: string | undefined
+
+/**
+ * Configure the capability/skill dot-directory name for non-DSH hosts
+ * (e.g. `setCapabilityHostDir('.workbuddy', join(homedir(), '.workbuddy'))`).
+ * DSH never calls this and retains its `.dsh` / `DSH_HOME` convention.
+ */
+export function setCapabilityHostDir(dirName: string, defaultHome?: string): void {
+  const clean = String(dirName ?? '').trim()
+  if (clean) capabilityHostDirName = clean
+  capabilityHostHomeOverride = defaultHome
+}
+
 /**
  * R52: capability KNOWLEDGE lives outside every skill provider root.
  *
- * Workspace: `<repo>/.dsh/capabilities/<name>.md` (never SKILL.md).
- * No git root: `<DSH_HOME>/capabilities/<workspace-token>/<name>.md`, so the
+ * Workspace: `<repo>/.dsh/capabilities/<name>.md` (or `<repo>/.workbuddy/capabilities/<name>.md` under WorkBuddy).
+ * No git root: `<HOST_HOME>/capabilities/<workspace-token>/<name>.md`, so the
  * shared user root stays workspace-isolated without a skill-looking directory.
  */
 export function resolveCapabilityRoot(workspaceKey: string | undefined, dshHome?: string): SkillRootInfo {
   const key = String(workspaceKey ?? '').trim()
-  const home = dshHome ?? process.env.DSH_HOME ?? join(homedir(), '.dsh')
+  const home = dshHome ?? capabilityHostHomeOverride ?? process.env.DSH_HOME ?? join(homedir(), capabilityHostDirName)
   const projectRoot = key ? findProjectRoot(key) : undefined
   if (projectRoot) {
     return {
-      root: join(projectRoot, '.dsh', 'capabilities'),
+      root: join(projectRoot, capabilityHostDirName, 'capabilities'),
       scope: 'project',
       shared: false,
-      note: '工作区能力知识面（<仓库根>/.dsh/capabilities，不在任何 skill provider 扫描根内）',
+      note: `工作区能力知识面（<仓库根>/${capabilityHostDirName}/capabilities，不在任何 skill provider 扫描根内）`,
     }
   }
   const token = workspaceSkillToken(key || 'unknown')
@@ -120,7 +135,7 @@ export function resolveCapabilityRoot(workspaceKey: string | undefined, dshHome?
     scope: 'user',
     shared: false,
     token,
-    note: '用户级能力知识面（<DSH_HOME>/capabilities/<workspace-token>；无 git 工作区按工作区隔离）',
+    note: `用户级能力知识面（${home}/capabilities/<workspace-token>；无 git 工作区按工作区隔离）`,
   }
 }
 

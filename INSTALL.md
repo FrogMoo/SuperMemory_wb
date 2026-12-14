@@ -201,3 +201,63 @@ node scripts/install-into-dsh.mjs
 | 插件面板报“无法访问 GitHub / 连接超时” | 安装器对 GitHub 有 5 秒连接检查；网络慢时改用本地 `.tgz` 绝对路径，或走方式 B 手动安装 |
 | 旧稳定 tgz 链接报 404 | 新 Release 不再上传自建资产，该链接从下一个发布版本起失效；改用 Git 地址或本地 `.tgz`（v1.3.5 及以前的资产仍可直接下载） |
 | 插件面板安装 `.tgz` 后没反应 | 完全退出并重启 DSH Desktop；到插件页确认 `@frogmoo/dsh-supermemory` 已启用 |
+
+---
+
+## WorkBuddy 桌面端安装、升级、数据互通与卸载
+
+适用于 **WorkBuddy Desktop**（已在 `v5.7.7` 与 `v5.13.1` 实机验证），产物完全自包含（零 `node_modules`），使用独立记忆库 `~/.workbuddy/supermemory/store.json`，与 DSH 互不干扰。
+
+### 安装与升级
+
+```bash
+pnpm install                  # 仅构建期需要依赖
+pnpm build:workbuddy          # 构建并组装 dist/workbuddy-plugin/
+pnpm smoke:workbuddy          # （可选）跑 16 项端到端冒烟验证
+pnpm install:workbuddy        # 自动备份配置、停止旧 Daemon 并安装到 ~/.workbuddy/plugins/cache/local-supermemory/
+```
+
+安装完成后，**完全退出并重启 WorkBuddy 桌面端**，新建一个对话即可生效：
+- 输入 `/memory-status` 查看状态与记忆统计；
+- 输入 `/memory-ui` 获取带访问令牌的本地 Web 管理台链接；
+- 每轮对话自动触发 `UserPromptSubmit` 首轮召回与 `PostToolUse` 过程内再召回，`Stop` 后台增量抽取事实与需求。
+
+### 可选配置（`~/.workbuddy/supermemory/config.json`）
+
+无该文件时全部使用零配置纯规则默认值（离线可用、不额外消耗模型 Token）。如需自定义，可按需创建：
+
+```json
+{
+  "guard": {
+    "hubReadonly": false
+  },
+  "daemon": {
+    "idleExitMs": 1800000
+  }
+}
+```
+
+- `guard.hubReadonly`：默认 `false`；设为 `true` 时，主会话调用 `Write`/`Edit`/`Bash`/`sm_cap_run` 会被 `PreToolUse` 拦截并引导委派给内置 `sm-executor` 子代理，子代理与只读操作自动放行。
+- 存储路径覆写：可通过环境变量 `SUPERMEMORY_STORE_PATH` 或 `config.json` 的 `storePath` 指定自定义存储文件。
+
+### DSH ↔ WorkBuddy 记忆库同步（默认只读预演）
+
+```bash
+# DSH -> WorkBuddy（只读预演，不修改文件）
+pnpm sync:workbuddy-store
+
+# 仅迁移指定工作区并真实写入（自动备份目标库）
+pnpm sync:workbuddy-store --workspace F:\10-SuperMemory_wb --apply
+
+# 反向：WorkBuddy -> DSH（预演）
+pnpm sync:workbuddy-store --reverse
+```
+
+### 卸载
+
+```bash
+node scripts/install-into-workbuddy.mjs --uninstall
+```
+
+卸载会安全停止运行中的 Daemon、从 `~/.workbuddy/settings.json` 与 `installed_plugins.json` 清除注册项并删除插件缓存目录；你的记忆库（`~/.workbuddy/supermemory/store.json`）默认保留，如需清空可手动删除该目录。
+

@@ -16,6 +16,14 @@ export type ZodModule = typeof import('zod')
 
 let zodPending: Promise<ZodModule> | undefined
 
+/**
+ * Optional override for non-DSH runtimes (e.g. bundled WorkBuddy plugin) that
+ * bundle zod directly instead of resolving it from a DSH host entry.
+ */
+export function setZodModule(z: ZodModule): void {
+  zodPending = Promise.resolve(z)
+}
+
 /** The host's zod module (v4), shared with the storage-domain layer. */
 export function getZod(): Promise<ZodModule> {
   return (zodPending ??= loadHostModule('zod') as Promise<ZodModule>)

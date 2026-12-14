@@ -1,0 +1,91 @@
+{
+  "description": "SuperMemory lifecycle hooks: auto-recall, topic-set routing, capability index, optional hub-readonly guard, in-request repeat recall, subagent archiving, and async background maintenance",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CODEBUDDY_PLUGIN_ROOT}/lib/hook-cli.js\" SessionStart",
+            "description": "Inject concise SuperMemory usage conventions on session startup",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CODEBUDDY_PLUGIN_ROOT}/lib/hook-cli.js\" UserPromptSubmit",
+            "description": "Run D1-D7 topic-set planning, R63 opening memory recall, and capability index injection",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit|Bash|NotebookEdit|.*sm_cap_run",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CODEBUDDY_PLUGIN_ROOT}/lib/hook-cli.js\" PreToolUse",
+            "description": "Optional hub-readonly guard (no-op unless guard.hubReadonly=true in config.json)",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CODEBUDDY_PLUGIN_ROOT}/lib/hook-cli.js\" PostToolUse",
+            "description": "In-request repeat recall on step cadence, tool error, or high keyword overlap",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CODEBUDDY_PLUGIN_ROOT}/lib/hook-cli.js\" SubagentStop",
+            "description": "Archive completed subagent handoff summary into SuperMemory dispatches & episodes",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CODEBUDDY_PLUGIN_ROOT}/lib/hook-cli.js\" Stop",
+            "description": "Enqueue non-blocking incremental fact & requirement extraction",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CODEBUDDY_PLUGIN_ROOT}/lib/hook-cli.js\" SessionEnd",
+            "description": "Flush remaining incremental transcript maintenance on session end",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
