@@ -13,6 +13,7 @@
  *   requirements (`extractRequirements` + `rememberRequirements`)
  * @module supermemory/adapters/workbuddy/hooks
  */
+import type { Context } from '@deepseek-ai/cordis'
 import {
   capabilityIndexRelevance,
   capabilityRows,
@@ -45,10 +46,12 @@ import {
 import { createMemoryVersioned } from '../../memory-versions.ts'
 import { renderRecallCard } from '../../recall.ts'
 import { extractRequirements, rememberRequirements } from '../../requirements.ts'
-import { deriveTitle, mergeTags, tagsOfBody } from '../../retrieval.ts'
-import { allocateSharedBudget, planRecall } from '../../retrieval-plan.ts'
+import { deriveTitle, mergeTags } from '../../retrieval.ts'
+import { createRerankCache, allocateSharedBudget, planRecall, type RerankCache } from '../../retrieval-plan.ts'
+import { createModelRerankRunner } from '../../rerank-model.ts'
 import { estimateTokens } from '../../retrieval-vocab.ts'
 import { newId, workspaceKeyOf, type Store } from '../../store.ts'
+import { fillTopicShapeOnCreate } from '../../topic-shape.ts'
 import { autoTopicSetTitle, matchTopicSetForTask } from '../../topicset-match.ts'
 import {
   TOPIC_PLAN_LIMITS,
@@ -58,10 +61,11 @@ import {
   type TopicSetLike,
 } from '../../topicset-plan.ts'
 import { resolveTopicTurnOnce } from '../../topicset-turn.ts'
-import { addMember, createTopicSet, getRouting, listTopicSets, setRouting, touchTopicSet } from '../../topicsets.ts'
+import { addMember, createTopicSet, getRouting, listTopicSets, touchTopicSet } from '../../topicsets.ts'
 import { recordTurnSequences, type ToolizeConfig } from '../../toolize.ts'
 import { getWebui } from '../../webui.ts'
 import { normalizeWorkbuddyCwd, type WorkbuddyConfig } from './config.ts'
+import { createWorkbuddyLlmContext } from './llm.ts'
 import { openUrlInBrowser } from './open-browser.ts'
 import { extractWorkbuddyUserText, readWorkbuddyTranscriptIncremental } from './transcript.ts'
 
@@ -192,7 +196,18 @@ export function createWorkbuddyHookEngine(
   store: Store,
   config: WorkbuddyConfig,
   logger: { info: (msg: string) => void; warn: (msg: string) => void },
+  providedCtx?: Context,
 ): WorkbuddyHookEngine {
+  const llmCtx = providedCtx ?? createWorkbuddyLlmContext(config)
+  const rerankCache: RerankCache | undefined = config.recall.rerank.enabled ? createRerankCache() : undefined
+  const rerankRunnerFor = (sessionId: string) => config.recall.rerank.enabled
+    ? createModelRerankRunner({
+        ctx: llmCtx,
+        logger,
+        sessionId,
+        timeoutMs: config.recall.rerank.timeoutMs,
+      })
+    : undefined
   const tracker = createTracker()
   const sessionTurns = new Map<string, number>()
   const sessionCwds = new Map<string, string>()
@@ -225,12 +240,10 @@ export function createWorkbuddyHookEngine(
     workspaceKey: string,
     seedText: string,
     opts: {
-      summary?: string
       memberId?: string
       memberKind?: 'root' | 'fork'
       memberTitle?: string
       model?: string
-      bindRouting?: boolean
       forceAllow?: boolean
     } = {},
   ): Promise<string | undefined> {
@@ -276,33 +289,33 @@ export function createWorkbuddyHookEngine(
         })
       }
       await touchTopicSet(store, match.topicSetId)
-      if (opts.bindRouting !== false && sessionId) {
-        await setRouting(store, sessionId, { activeTopicSetId: match.topicSetId, driftCount: 0 })
-      }
       return match.topicSetId
     }
 
     // 3. Auto-create a new TopicSet for this conversation/subagent task.
+    // D2/D7: never activate it and never write the raw prompt into its summary.
+    // Title only by default; an enabled external LLM fills tags/summary via
+    // fillTopicShapeOnCreate (heuristic stays empty when no model is configured).
     const title = autoTopicSetTitle(cleanSeed)
-    const keywords = tagsOfBody(cleanSeed).slice(0, 8)
-    const summary = opts.summary || clipAtBoundary(cleanSeed.replace(/\s+/g, ' ').trim(), 160)
     const topicSetId = await createTopicSet(store, {
       workspaceKey,
       title,
-      summary,
-      keywords,
     })
+    try {
+      await fillTopicShapeOnCreate({ ctx: llmCtx, store, logger }, topicSetId, cleanSeed, { tags: true, summary: true })
+    } catch (error) {
+      logger.warn(`supermemory: workbuddy auto topic shape skipped: ${String(error).slice(0, 160)}`)
+    }
+    const shaped = store.topicsets.get(topicSetId)
     if (memberId) {
       await addMember(store, topicSetId, {
         sessionId: memberId,
         kind: memberKind,
-        title: opts.memberTitle || title,
+        title: opts.memberTitle || shaped?.title || title,
         ...(opts.model ? { model: opts.model } : {}),
       })
     }
-    if (opts.bindRouting !== false && sessionId) {
-      await setRouting(store, sessionId, { activeTopicSetId: topicSetId, driftCount: 0 })
-    }
+    await touchTopicSet(store, topicSetId)
     logger.info(`supermemory: workbuddy auto-created topic set ${topicSetId} (${title})`)
     return topicSetId
   }
@@ -330,12 +343,10 @@ export function createWorkbuddyHookEngine(
     const now = Date.now()
     const agentType = job.agentType?.trim() || 'general-purpose'
     const topicSetId = await ensureSessionTopicSet(job.sessionId, workspaceKey, task, {
-      summary: summary || title,
       memberId: agentId,
       memberKind: 'fork',
       memberTitle: title,
       ...(job.model ? { model: job.model } : {}),
-      bindRouting: true,
       forceAllow: true,
     })
 
@@ -427,7 +438,6 @@ export function createWorkbuddyHookEngine(
       resolvedTopicSetId = await ensureSessionTopicSet(sessionId, workspaceKey, topicSeed.text, {
         memberId: sessionId,
         memberKind: 'root',
-        bindRouting: true,
       }) ?? resolvedTopicSetId
     }
 
@@ -438,7 +448,7 @@ export function createWorkbuddyHookEngine(
       const taskText = topicSeed?.text || latestTurnPrompt.get(sessionId) || messages[0]?.text || ''
       if (taskText) {
         await recordTurnSequences(
-          undefined,
+          llmCtx,
           store,
           workspaceKey,
           toolTrace.map((t) => t.tool),
@@ -478,7 +488,7 @@ export function createWorkbuddyHookEngine(
           store,
           workspaceKey,
           { title, keywords, text: fact.text },
-          { now, ...collectionPolicy },
+          { now, ...collectionPolicy, deps: { ctx: llmCtx, logger } },
         )
         const collectionId = 'error' in assignment ? undefined : assignment.collectionId
         await createMemoryVersioned(store, workspaceKey, {
@@ -711,6 +721,7 @@ export function createWorkbuddyHookEngine(
 
     // 3. R63 layered memory recall + shared budget pool (memory + topic + capability)
     const recallHint = '复取：memory_recall ' + clipQueryHint(userText)
+    const openingRerankRunner = rerankRunnerFor(sessionId)
     const plan = await planRecall(store, workspaceKey, userText, {
       profile: config.recall.profile,
       scenario: 'prestep',
@@ -719,6 +730,8 @@ export function createWorkbuddyHookEngine(
       now: Date.now(),
       recentIds,
       rerankPolicy: config.recall.rerank,
+      ...(openingRerankRunner ? { rerankRunner: openingRerankRunner } : {}),
+      ...(openingRerankRunner && rerankCache ? { rerankCache } : {}),
     })
 
     const memoryFull = plan.items.length > 0
@@ -859,6 +872,7 @@ export function createWorkbuddyHookEngine(
       return {}
     }
 
+    const repeatRerankRunner = rerankRunnerFor(sessionId)
     let plan = await planRecall(store, workspaceKey, queryText, {
       profile: config.recall.profile,
       scenario: 'prestep',
@@ -871,6 +885,8 @@ export function createWorkbuddyHookEngine(
       evidenceWeight: trigger === 'hot' ? 0.6 : 0.35,
       recentIds: [...state.injectedHistory.keys()],
       rerankPolicy: config.recall.rerank,
+      ...(repeatRerankRunner ? { rerankRunner: repeatRerankRunner } : {}),
+      ...(repeatRerankRunner && rerankCache ? { rerankCache } : {}),
     })
 
     // On a hot tool error unrelated to the opening intent, also probe directly
@@ -886,6 +902,8 @@ export function createWorkbuddyHookEngine(
         excludeIds: state.injectedIds,
         recentIds: [...state.injectedHistory.keys()],
         rerankPolicy: config.recall.rerank,
+        ...(repeatRerankRunner ? { rerankRunner: repeatRerankRunner } : {}),
+        ...(repeatRerankRunner && rerankCache ? { rerankCache } : {}),
       })
     }
 

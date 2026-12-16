@@ -35,6 +35,10 @@ const MANAGED_COMMANDS = [
   'memory-merge.md',
   'memory-reqs.md',
   'memory-wrap.md',
+  'memory-new.md',
+  'memory-topicsets.md',
+  'memory-scan.md',
+  'memory-help.md',
 ]
 const LEGACY_COMMANDS = [
   'sm-ui.md',

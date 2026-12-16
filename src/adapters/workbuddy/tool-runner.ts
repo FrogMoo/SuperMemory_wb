@@ -28,9 +28,10 @@ import { executeHistory, executeRecall, executeRemember } from '../../tools/memo
 import { executeNewTopicset, executeTopicsets } from '../../tools/topicset-handlers.ts'
 import { diagnoseTopicSets, renderTopicSetDoctorText } from '../../topicset-doctor.ts'
 import { mergeTopicSets, renderMergeReport } from '../../topicset-merge.ts'
-import { getRouting, getTopicSet, listTopicSets, updateTopicSetSummary } from '../../topicsets.ts'
+import { getRouting, getTopicSet, listTopicSets, stickySuspension, updateTopicSetSummary } from '../../topicsets.ts'
 import { getWebui } from '../../webui.ts'
 import { normalizeWorkbuddyCwd, type WorkbuddyConfig } from './config.ts'
+import { createWorkbuddyLlmContext } from './llm.ts'
 import { openUrlInBrowser } from './open-browser.ts'
 
 export interface WorkbuddyToolCallContext {
@@ -54,6 +55,7 @@ export const WORKBUDDY_TOOL_DEFINITIONS: readonly WorkbuddyToolDefinition[] = [
     description:
       '将一条【结论性】事实记忆写入 SuperMemory：跨会话持久、按工作区隔离。只记结论——可复用的事实、决策、约定、构建命令、文件用途；'
       + '禁止记录过程流水账或工具调用日志。必须同时给出 title（≤48字结论标题）+ tags（3–8个短词）+ text（自包含正文）。'
+      + '记忆按「记忆集合 + 条目」组织：有外部模型时由模型判定集合归属与原子拆分；无模型时退化为启发式（标题/标签/正文相似度）。'
       + '同 key 内容不同则就地升版并归档历史（memory_history 可溯源），同 key 内容相同则幂等返回。',
     inputSchema: {
       type: 'object',
@@ -72,8 +74,9 @@ export const WORKBUDDY_TOOL_DEFINITIONS: readonly WorkbuddyToolDefinition[] = [
   {
     name: 'memory_recall',
     description:
-      '按工作区从 SuperMemory 检索跨会话记忆（两级检索：L0 清洗 + CJK bigram + BM25 + 集合重排，返回结论、版本号与相关话题集候选）。'
-      + '回答“之前说过/做过什么”、历史约定、构建命令、文件用途前优先调用。',
+      '按工作区从 SuperMemory 检索跨会话记忆（两级检索：L0 清洗 + CJK bigram + BM25 + 集合重排，可选外部模型精排；'
+      + '返回结论、版本号、命中的记忆集合与相关话题集候选）。回答“之前说过/做过什么”、历史约定、构建命令、文件用途前优先调用。'
+      + '返回的 topicSets 是显式查询候选，不代表激活或归属。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -93,6 +96,7 @@ export const WORKBUDDY_TOOL_DEFINITIONS: readonly WorkbuddyToolDefinition[] = [
       properties: {
         memoryId: { type: 'string', description: '记忆 ID' },
         key: { type: 'string', description: '记忆稳定键（与 memoryId 二选一）' },
+        limit: { type: 'number', description: '返回版本数上限（默认 20，最大 50）' },
         workspace: { type: 'string', description: '可选：工作区绝对路径' },
       },
     },
@@ -246,12 +250,14 @@ export const WORKBUDDY_TOOL_DEFINITIONS: readonly WorkbuddyToolDefinition[] = [
         title: { type: 'string', description: '人类可读标题' },
         description: { type: 'string', description: '何时使用该能力（路由依据）' },
         entry: { type: 'string', description: '可选：可执行入口命令（留空则为仅知识能力）' },
+        doc: { type: 'string', description: '可选：文档路径（相对仓库根，如 docs/git-sync.md）' },
         scope: { type: 'string', description: '可选：适用目录范围（默认当前工作区）' },
         dryRunArg: { type: 'string', description: '可选：预演参数（如 --dry-run）' },
         writeConfirm: { type: 'boolean', description: '真实执行是否需要 confirm=true 确认' },
         skill: { type: 'boolean', description: '显式声明为仅知识能力' },
         runnable: { type: 'boolean', description: '是否允许执行（默认 true）' },
         body: { type: 'string', description: '可选：能力知识面 Markdown 正文（触发条件/步骤/坑/验证）' },
+        whenToUse: { type: 'string', description: '可选：兼容旧参数的适用时机说明（路由描述仍以 description 为准）' },
         changelog: { type: 'string', description: '可选：本次更新说明' },
         tags: { type: 'array', items: { type: 'string' }, description: '可选：标签' },
         workspace: { type: 'string', description: '可选：工作区绝对路径' },
@@ -299,6 +305,7 @@ export function createWorkbuddyToolRunner(
   store: Store,
   config: WorkbuddyConfig,
   logger: { info: (msg: string) => void; warn: (msg: string) => void },
+  providedCtx?: Context,
 ): WorkbuddyToolRunner {
   const rerankCache: RerankCache | undefined = config.recall.rerank.enabled ? createRerankCache() : undefined
   const writePolicy = collectionWritePolicy(config.recall.profile)
@@ -315,19 +322,23 @@ export function createWorkbuddyToolRunner(
     },
   }
 
-  // WorkBuddy has no Cordis ctx; handlers that accept optional ctx degrade cleanly to heuristics.
+  // Shared core expects a Cordis-shaped ctx. The WorkBuddy LLM bridge projects
+  // config.llm into ctx.get('llm'); host-only seams (tool registry / live agents)
+  // stay inert. Keep a separate undefined host ctx for DSH-native host actions
+  // (e.g. topic-set merge host title renames) that must not run in WorkBuddy.
+  const coreCtx: Context = providedCtx ?? createWorkbuddyLlmContext(config)
   const noCtx = undefined as unknown as Context
   const deps: ToolsDeps = {
-    ctx: noCtx,
+    ctx: coreCtx,
     store,
     dispatch: {
-      ctx: noCtx,
+      ctx: coreCtx,
       store,
       logger,
       planMode: config.route.planProfile,
       driftTurns: config.route.driftTurns,
     },
-    model: { ctx: noCtx, store, logger },
+    model: { ctx: coreCtx, store, logger },
     logger,
   }
 
@@ -372,10 +383,11 @@ export function createWorkbuddyToolRunner(
           return executeHistory(deps, {
             ...(typeof args.memoryId === 'string' ? { memoryId: args.memoryId } : {}),
             ...(typeof args.key === 'string' ? { key: args.key } : {}),
+            ...(typeof args.limit === 'number' ? { limit: args.limit } : {}),
           }, exec)
 
         case 'memory_topicsets':
-          return executeTopicsets(noCtx, deps, {
+          return executeTopicsets(coreCtx, deps, {
             ...(typeof args.topicSetId === 'string' ? { topicSetId: args.topicSetId } : {}),
             ...(typeof args.action === 'string' ? { action: args.action as 'list' | 'activate' | 'deactivate' } : {}),
             ...(typeof args.topicSet === 'string' ? { topicSet: args.topicSet } : {}),
@@ -419,19 +431,44 @@ export function createWorkbuddyToolRunner(
           }
           const topicSets = listTopicSets(store, workspaceKey)
           const routing = sessionId ? getRouting(store, sessionId) : undefined
-          const activeTopic = routing?.activeTopicSetId
+          const activeCandidate = routing?.activeTopicSetId
             ? store.topicsets.get(routing.activeTopicSetId)
             : undefined
+          // Routing is keyed by session id, while status is queried per
+          // workspace. Never present another workspace's active set as this
+          // workspace's active TopicSet.
+          const activeTopic = activeCandidate && activeCandidate.workspaceKey === workspaceKey
+            ? activeCandidate
+            : undefined
+          const suspension = sessionId
+            ? stickySuspension(store, sessionId, config.route.driftTurns)
+            : undefined
           const requirements = openRequirements(store, workspaceKey).length
+          const totalRequirements = [...store.requirements.entries()]
+            .filter(([, r]) => r.workspaceKey === workspaceKey).length
           const files = filemapEntries(store, workspaceKey).length
           const capabilities = capabilityRows(store, workspaceKey).filter((e) => e.record.kind !== 'proposal' && e.record.enabled !== false).length
           const wsTopicIds = new Set(topicSets.map(([id]) => id))
+          const wsDispatchIds = new Set<string>()
+          const wsBranchIds = new Set<string>()
           let subagentDispatches = 0
-          for (const [, d] of store.dispatches.entries()) {
+          for (const [dispatchId, d] of store.dispatches.entries()) {
             if ((d.topicSetId && wsTopicIds.has(d.topicSetId)) || d.tags.includes('ws:' + workspaceKey)) {
               subagentDispatches += 1
+              wsDispatchIds.add(dispatchId)
+              if (d.branchSessionId) wsBranchIds.add(d.branchSessionId)
             }
           }
+          const episodes = [...store.episodes.entries()]
+            .filter(([, ep]) => ep.topicSetId !== undefined && wsTopicIds.has(ep.topicSetId)).length
+          const signals = [...store.signals.entries()]
+            .filter(([, row]) => row.workspaceKey === workspaceKey).length
+          const openQuestions = [...store.questions.entries()]
+            .filter(([, row]) => row.status === 'open'
+              && ((row.topicSetId !== undefined && wsTopicIds.has(row.topicSetId))
+                || (row.dispatchId !== undefined && wsDispatchIds.has(row.dispatchId))
+                || wsBranchIds.has(row.branchSessionId))).length
+          const hot = sessionId ? store.hotcache.get(sessionId) : undefined
           const webui = getWebui()
           return {
             status: 'ok' as const,
@@ -440,16 +477,32 @@ export function createWorkbuddyToolRunner(
             memories,
             collections,
             topicSets: topicSets.length,
-            activeTopicSet: routing?.activeTopicSetId
-              ? { id: routing.activeTopicSetId, title: activeTopic?.title ?? '', driftCount: routing.driftCount ?? 0 }
+            activeTopicSet: routing?.activeTopicSetId && activeTopic
+              ? {
+                  id: routing.activeTopicSetId,
+                  title: activeTopic?.title ?? '',
+                  driftCount: routing.driftCount ?? 0,
+                  suspended: Boolean(suspension?.suspended),
+                }
               : null,
             openRequirements: requirements,
+            totalRequirements,
+            episodes,
+            signals,
+            openQuestions,
+            lastMaintainedSeq: hot?.lastMaintainedSeq ?? null,
             filemapEntries: files,
             capabilities,
             subagentDispatches,
             guardHubReadonly: config.guard.hubReadonly,
             recallProfile: config.recall.profile,
             topicPlanProfile: config.route.planProfile,
+            llm: {
+              enabled: config.llm.enabled,
+              configured: Boolean(config.llm.enabled && config.llm.baseUrl.trim() && config.llm.model.trim()),
+              model: config.llm.model,
+              hasApiKey: Boolean(config.llm.apiKey),
+            },
             webui: webui?.enabled
               ? { enabled: true, url: webui.url(sessionId || undefined, workspaceKey) }
               : { enabled: false },
@@ -554,9 +607,9 @@ export function createWorkbuddyToolRunner(
           const summary = String(args.summary ?? '').trim().slice(0, 1000)
           if (!summary) return { status: 'error' as const, message: 'summary 不能为空' }
           const requestedId = typeof args.topicSetId === 'string' && args.topicSetId.trim() ? args.topicSetId.trim() : undefined
-          const targetId = requestedId || getRouting(store, sessionId)?.activeTopicSetId || listTopicSets(store, workspaceKey)[0]?.[0]
+          const targetId = requestedId || getRouting(store, sessionId)?.activeTopicSetId
           if (!targetId) {
-            return { status: 'error' as const, message: '当前工作区还没有活跃话题集，可先调用 memory_new_topicset 创建。' }
+            return { status: 'error' as const, message: '当前没有激活的话题集；请先显式激活（@话题集名 / memory_topicsets activate）或传入 topicSetId。' }
           }
           const ts = getTopicSet(store, targetId)
           if (!ts || ts.workspaceKey !== workspaceKey) {
@@ -575,7 +628,7 @@ export function createWorkbuddyToolRunner(
 
         case 'memory_toolize': {
           const cwd = exec.agent?.session?.header?.cwd
-          return executeToolize(noCtx, deps, {
+          return executeToolize(coreCtx, deps, {
             ...(typeof args.accept === 'boolean' ? { accept: args.accept } : {}),
             ...(typeof args.decline === 'boolean' ? { decline: args.decline } : {}),
             ...(typeof args.cleanup === 'boolean' ? { cleanup: args.cleanup } : {}),
@@ -593,6 +646,7 @@ export function createWorkbuddyToolRunner(
             ...(typeof args.dryRunArg === 'string' ? { dryRunArg: args.dryRunArg } : {}),
             ...(typeof args.writeConfirm === 'boolean' ? { writeConfirm: args.writeConfirm } : {}),
             ...(typeof args.body === 'string' ? { body: args.body } : {}),
+            ...(typeof args.whenToUse === 'string' ? { whenToUse: args.whenToUse } : {}),
             ...(typeof args.changelog === 'string' ? { changelog: args.changelog } : {}),
             ...(Array.isArray(args.tags) ? { tags: args.tags.map(String) } : {}),
           }, exec)

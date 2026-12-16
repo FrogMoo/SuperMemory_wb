@@ -124,7 +124,7 @@ export interface StandaloneWebuiSettingsHandler {
  */
 export function createStandaloneWebui(
   store: Store,
-  config: Omit<WebuiConfig, 'carrier'> & { staticDir?: string; settings?: StandaloneWebuiSettingsHandler },
+  config: Omit<WebuiConfig, 'carrier'> & { staticDir?: string; settings?: StandaloneWebuiSettingsHandler; llmCtx?: Context },
   getPort: () => number,
   logger: Logger,
 ): StandaloneWebui {
@@ -156,7 +156,9 @@ export function createStandaloneWebui(
           }
         } else if (req.method === 'GET' && readOnly) body = Object.fromEntries(url.searchParams.entries())
         else return sendJson(res, 405, { ok: false, error: readOnly ? 'GET or POST required' : 'POST required' }, head)
-        return await handleApi(res, route, body, store, logger, undefined, collectionPolicy, config.settings)
+        // WorkBuddy has no Cordis host context: use a separate LLM-capable ctx
+        // for model-assisted writes while host-only seams stay undefined.
+        return await handleApi(res, route, body, store, logger, undefined, collectionPolicy, config.settings, config.llmCtx)
       }
       if (req.method !== 'GET' && !head) return sendJson(res, 405, { ok: false, error: 'GET required' }, head)
       return await serveStatic(res, sub, head, staticDir, authorized ? token : '')
@@ -406,8 +408,10 @@ async function handleApi(
   ctx?: Context,
   writePolicy: CollectionWritePolicy = collectionWritePolicy(undefined),
   settingsHandler?: StandaloneWebuiSettingsHandler,
+  llmCtx?: Context,
 ): Promise<void> {
   const ws = text(body.ws)
+  const llmDepsCtx = llmCtx ?? ctx
   const fail = (error: string) => sendJson(res, 400, { ok: false, error })
   // Every mutating endpoint writes a workspace-scoped row; an empty ws used to
   // create rows that belong to NO workspace (invisible to every filter, and a
@@ -468,7 +472,7 @@ async function handleApi(
             })
           }
           const assignment = await resolveCollectionForEntry(store, ws, { title, keywords, text: memText },
-            { now, ...(ctx ? { deps: { ctx, logger } } : {}), ...writePolicy })
+            { now, ...(llmDepsCtx ? { deps: { ctx: llmDepsCtx, logger } } : {}), ...writePolicy })
           if ('error' in assignment) return fail(assignment.error)
           const result = await updateMemoryVersioned(store, ws, sameKey[0], {
             title, text: memText, tags: keywords,
@@ -486,7 +490,7 @@ async function handleApi(
       // memory_remember (related collection → append entry; no new collection).
       // R27 需求④.3: 与大模型判定同源（无 llm 服务时静默退化为相似度匹配）。
       const assignment = await resolveCollectionForEntry(store, ws, { title, keywords, text: memText },
-        { now, ...(ctx ? { deps: { ctx, logger } } : {}), ...writePolicy })
+            { now, ...(llmDepsCtx ? { deps: { ctx: llmDepsCtx, logger } } : {}), ...writePolicy })
       if ('error' in assignment) return fail(assignment.error)
       // R30 需求①: 新建 v1 + 归档 v1 历史（版本化创建的唯一入口）。
       const id = await createMemoryVersioned(store, ws, {
@@ -610,7 +614,7 @@ async function handleApi(
       // failure keeps exactly what was written above.
       try {
         await fillTopicShapeOnCreate(
-          { ctx, store, logger: { warn: (msg) => logger.warn(msg) } },
+          { ctx: llmDepsCtx, store, logger: { warn: (msg) => logger.warn(msg) } },
           id,
           text(body.summary),
           { tags: list(body.keywords).length === 0, summary: !text(body.summary) },
@@ -649,7 +653,7 @@ async function handleApi(
       await setRouting(store, sessionId, { activeTopicSetId: id, driftCount: 0 })
       await touchTopicSet(store, id)
       // R19 需求⑥: activation triggers a content-gated, throttled regeneration.
-      noteTopicSetActivated({ ctx, store, logger: { warn: (msg) => logger.warn(msg) } }, id)
+      noteTopicSetActivated({ ctx: llmDepsCtx, store, logger: { warn: (msg) => logger.warn(msg) } }, id)
       logger.info(`supermemory: webui activated ${id} for ${sessionId}`)
       return sendJson(res, 200, { ok: true })
     }

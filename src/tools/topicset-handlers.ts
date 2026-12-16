@@ -66,7 +66,9 @@ export async function executeTopicsets(
   })
   if (args.topicSetId) {
     const topicSet = store.topicsets.get(String(args.topicSetId))
-    if (!topicSet) return { items: [], total: 0 }
+    // Explicit-id lookup is still workspace-scoped: a caller must not be able
+    // to read a topic set that belongs to another workspace by guessing its id.
+    if (!topicSet || topicSet.workspaceKey !== workspaceKey) return { items: [], total: 0 }
     return { items: [toItem(String(args.topicSetId), topicSet)], total: 1 }
   }
   const items = listTopicSets(store, workspaceKey).map(([id, topicSet]) => toItem(id, topicSet))

@@ -2,10 +2,10 @@
 /**
  * End-to-end smoke suite for the built WorkBuddy plugin (`dist/workbuddy-plugin/`).
  *
- * Covers Phase 1 + Phase 2 + Phase 3 + Phase 4 (16 checks):
+ * Covers Phase 1 + Phase 2 + Phase 3 + Phase 4 + parity fixes (17 checks):
  *  1. Assembled plugin shape (plugin.json inline mcpServers/hooks/commands/skills/agents, lib/*, web/*)
- *  2. MCP stdio handshake & tools/list (14 tools)
- *  3. `memory_remember` (v1 -> v2 upgrade) & `memory_history`
+ *  2. MCP stdio handshake & tools/list (17 tools)
+ *  3. `memory_remember` (v1 -> v2 upgrade) & `memory_history` (incl. limit)
  *  4. `memory_recall` & workspace isolation
  *  5. `memory_new_topicset`, `memory_topicsets`, `memory_status`, `memory_doctor`, `memory_organize`
  *  6. `memory_scan` & `memory_export`
@@ -17,10 +17,13 @@
  * 12. Hook CLI `SubagentStop` archiving into `dispatches` & `episodes` + idempotency
  * 13. Hook CLI `PreToolUse` optional `guard.hubReadonly` (default allow; enabled -> deny main write, allow subagent & read)
  * 14. `memory_ui` -> live standalone WebUI HTTP/API (incl. capability toggle without DSH ctx) + Hook CLI fail-open
- * 15. FileStore persistence & clean daemon shutdown
+ * 15. External LLM bridge: live settings -> OpenAI-compatible topic shape + key clearing
+ * 16. FileStore persistence & clean daemon shutdown
+ * 17. DSH <-> WorkBuddy store sync (dry-run / apply / idempotent)
  */
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
+import { createServer } from 'node:http'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -46,6 +49,10 @@ function assertPluginShape() {
     'commands/memory-merge.md',
     'commands/memory-reqs.md',
     'commands/memory-wrap.md',
+    'commands/memory-new.md',
+    'commands/memory-topicsets.md',
+    'commands/memory-scan.md',
+    'commands/memory-help.md',
     'agents/sm-executor.md',
     'agents/sm-reviewer.md',
     'lib/daemon.js',
@@ -168,7 +175,7 @@ async function shutdownDataDirDaemon(dir) {
 
 async function main() {
   assertPluginShape()
-  console.log('[1/16] plugin shape OK (hooks + 7 commands + 2 agents + skill + inline mcpServers + web)')
+  console.log('[1/17] plugin shape OK (hooks + 14 commands + 2 agents + skill + inline mcpServers + web)')
 
   const tmp = mkdtempSync(join(tmpdir(), 'sm-wb-smoke-'))
   const dataDir = join(tmp, 'data')
@@ -224,7 +231,7 @@ async function main() {
       assert.ok(names.includes(expected), `missing tool in tools/list: ${expected}`)
     }
     assert.equal(names.length, 17)
-    console.log(`[2/16] MCP handshake & tools/list OK (${names.length} tools)`)
+    console.log(`[2/17] MCP handshake & tools/list OK (${names.length} tools)`)
 
     // 3. Remember v1 -> v2 + history
     const rem1 = await mcp.callTool('memory_remember', {
@@ -247,7 +254,9 @@ async function main() {
     const hist = await mcp.callTool('memory_history', { key: 'build-cmd' })
     assert.equal(hist.currentVersion, 2)
     assert.equal(hist.versions.length, 2)
-    console.log('[3/16] memory_remember v1->v2 & memory_history OK')
+    const histLimited = await mcp.callTool('memory_history', { key: 'build-cmd', limit: 1 })
+    assert.equal(histLimited.versions.length, 1, 'memory_history limit must cap returned versions')
+    console.log('[3/17] memory_remember v1->v2 & memory_history OK')
 
     // 4. Recall + workspace isolation
     const recA = await mcp.callTool('memory_recall', { query: 'WorkBuddy 构建 安装 命令' })
@@ -256,7 +265,7 @@ async function main() {
 
     const recB = await mcp.callTool('memory_recall', { query: 'WorkBuddy 构建 安装 命令', workspace: wsB })
     assert.equal(recB.items.length, 0, 'wsB must not see wsA memories')
-    console.log('[4/16] memory_recall & workspace isolation OK')
+    console.log('[4/17] memory_recall & workspace isolation OK')
 
     // 5. TopicSets + status + doctor + organize (preview)
     const createdTs = await mcp.callTool('memory_new_topicset', {
@@ -269,6 +278,8 @@ async function main() {
     const tsList = await mcp.callTool('memory_topicsets', { action: 'list' })
     assert.equal(tsList.total, 1)
     assert.equal(tsList.items[0].title, 'WorkBuddy 适配研发')
+    const tsCross = await mcp.callTool('memory_topicsets', { topicSetId: createdTs.topicSetId, workspace: wsB })
+    assert.equal(tsCross.total, 0, 'explicit topicSetId lookup must stay workspace-scoped')
 
     const tsOff = await mcp.callTool('memory_topicsets', { action: 'deactivate' })
     assert.equal(tsOff.status, 'ok')
@@ -283,6 +294,9 @@ async function main() {
     assert.equal(statusRes.topicSets, 1)
     assert.equal(statusRes.activeTopicSet?.id, createdTs.topicSetId)
     assert.equal(statusRes.guardHubReadonly, false)
+    assert.equal(typeof statusRes.episodes, 'number')
+    assert.equal(typeof statusRes.signals, 'number')
+    assert.equal(statusRes.llm.enabled, false)
 
     const docRes = await mcp.callTool('memory_doctor', {})
     assert.equal(docRes.status, 'ok')
@@ -313,7 +327,7 @@ async function main() {
     })
     assert.equal(wrapRes.status, 'ok')
     assert.match(wrapRes.summary, /对齐验证/)
-    console.log('[5/16] topicsets, memory_status, memory_doctor & memory_organize(preview) OK')
+    console.log('[5/17] topicsets, memory_status, memory_doctor & memory_organize(preview) OK')
 
     // 6. Scan & Export
     const scanRes = await mcp.callTool('memory_scan', {})
@@ -324,7 +338,7 @@ async function main() {
     assert.equal(expRes.status, 'exported')
     assert.ok(existsSync(expRes.path))
     assert.match(readFileSync(expRes.path, 'utf8'), /install:workbuddy/)
-    console.log('[6/16] memory_scan & memory_export OK')
+    console.log('[6/17] memory_scan & memory_export OK')
 
     // 7. Unified capabilities: .workbuddy/capabilities/<name>.md + sm_cap_doc + sm_cap_run
     writeFileSync(
@@ -373,7 +387,7 @@ async function main() {
     const listedCaps = await mcp.callTool('memory_toolize', {})
     assert.equal(listedCaps.status, 'listed')
     assert.ok(listedCaps.capabilities.some((c) => c.logicalName === 'wb-release-check'))
-    console.log('[7/16] unified capabilities (.workbuddy/capabilities, sm_cap_doc, sm_cap_run gates) OK')
+    console.log('[7/17] unified capabilities (.workbuddy/capabilities, sm_cap_doc, sm_cap_run gates) OK')
 
     // 8. Hook CLI SessionStart
     const hookSessId = 'wb-hook-smoke-sess'
@@ -385,7 +399,7 @@ async function main() {
     )
     assert.equal(startOut.hookSpecificOutput?.hookEventName, 'SessionStart')
     assert.match(startOut.hookSpecificOutput?.additionalContext || '', /\[supermemory-plugin-prompt\]/)
-    console.log('[8/16] Hook CLI SessionStart injection OK')
+    console.log('[8/17] Hook CLI SessionStart injection OK')
 
     // 9. Hook CLI UserPromptSubmit (opening recall + @topic + capability index + lowercase drive + <system-reminder>)
     const bigReminder = '<system-reminder data-role="user-context">'
@@ -425,7 +439,7 @@ async function main() {
     )
     const uiHookCtx = uiHookOut.hookSpecificOutput?.additionalContext || ''
     assert.match(uiHookCtx, /http:\/\/127\.0\.0\.1:\d+\/supermemory\/\?/)
-    console.log('[9/16] Hook CLI UserPromptSubmit opening recall + @topic + capability index + /memory-ui fast-path OK')
+    console.log('[9/17] Hook CLI UserPromptSubmit opening recall + @topic + capability index + /memory-ui fast-path OK')
 
     // 10. Hook CLI PostToolUse (in-request repeat recall on tool error + dedupe)
     await mcp.callTool('memory_remember', {
@@ -452,7 +466,7 @@ async function main() {
     assert.match(postCtx, /\[supermemory-相关记忆补充\]/)
     assert.match(postCtx, /EBUSY/)
     assert.ok(!postCtx.includes('install:workbuddy'), 'repeat recall must dedupe already-injected opening memory')
-    console.log('[10/16] Hook CLI PostToolUse in-request repeat recall + dedupe OK')
+    console.log('[10/17] Hook CLI PostToolUse in-request repeat recall + dedupe OK')
 
     // 11. Hook CLI Stop + JSONL transcript incremental maintenance + anti-leak + cursor idempotency
     const transcriptFile = join(tmp, 'wb-session.jsonl')
@@ -531,11 +545,15 @@ async function main() {
     })
     const wsBStatus = await mcp.callTool('memory_status', { workspace: wsB })
     assert.equal(wsBStatus.topicSets, 1, 'Stop maintenance on a fresh session must auto-create 1 TopicSet')
+    assert.equal(wsBStatus.activeTopicSet, null, 'D2: automatic Stop maintenance must NEVER activate a TopicSet')
     const wsBTopics = await mcp.callTool('memory_topicsets', { action: 'list', workspace: wsB })
     assert.equal(wsBTopics.items.length, 1)
     assert.match(wsBTopics.items[0].title, /支付回调幂等校验/)
+    assert.ok(!String(wsBTopics.items[0].summary || '').includes('支付回调幂等校验'), 'D7: raw user prompt must not be copied into auto-created summary')
+    const wrapNoActive = await mcp.callTool('memory_wrap', { workspace: wsB, summary: '不应写入其他话题集' })
+    assert.equal(wrapNoActive.status, 'error', 'memory_wrap must require an explicit/active TopicSet, never fall back to the first set')
 
-    console.log('[11/16] Hook CLI Stop incremental JSONL maintenance, anti-leak & auto-TopicSet OK')
+    console.log('[11/17] Hook CLI Stop incremental JSONL maintenance, anti-leak & auto-TopicSet OK')
 
     // 12. Hook CLI SubagentStop archiving into dispatches & episodes + idempotency
     const agentTranscript = join(tmp, 'agent-sub-1.jsonl')
@@ -594,7 +612,7 @@ async function main() {
     const storeSnapshot = JSON.parse(readFileSync(join(dataDir, 'store.json'), 'utf8'))
     assert.equal(Object.keys(storeSnapshot.tables.dispatches).length, 1)
     assert.equal(Object.keys(storeSnapshot.tables.episodes).length, 1)
-    console.log('[12/16] Hook CLI SubagentStop dispatch & episode archiving + idempotency OK')
+    console.log('[12/17] Hook CLI SubagentStop dispatch & episode archiving + idempotency OK')
 
     // 13. Hook CLI PreToolUse optional hub-readonly guard (default allow vs enabled deny)
     const defaultPre = runHookCli(
@@ -640,7 +658,7 @@ async function main() {
     )
     assert.deepEqual(guardAllowRead, {}, 'main session Read must be allowed when guard.hubReadonly=true')
     await shutdownDataDirDaemon(guardDataDir)
-    console.log('[13/16] Hook CLI PreToolUse optional hub-readonly guard OK')
+    console.log('[13/17] Hook CLI PreToolUse optional hub-readonly guard OK')
 
     // 14. WebUI HTTP/API (including capability status toggle without DSH ctx) + Hook CLI fail-open
     const uiRes = await mcp.callTool('memory_ui', {})
@@ -748,7 +766,71 @@ async function main() {
       wsA,
     )
     assert.deepEqual(failOpenOut, {})
-    console.log('[14/16] WebUI HTTP/API (incl. capability CRUD without ctx) & Hook CLI fail-open OK')
+    console.log('[14/17] WebUI HTTP/API (incl. capability CRUD without ctx) & Hook CLI fail-open OK')
+
+    // 15. External LLM bridge: settings saved live -> OpenAI-compatible call for topic shape
+    const wsLlm = join(tmp, 'ws-llm')
+    mkdirSync(wsLlm, { recursive: true })
+    let llmRequests = 0
+    let llmAuth = ''
+    let llmBody = null
+    const llmServer = createServer((req, res) => {
+      const chunks = []
+      req.on('data', (chunk) => chunks.push(chunk))
+      req.on('end', () => {
+        llmRequests += 1
+        llmAuth = String(req.headers.authorization || '')
+        try { llmBody = JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch { llmBody = null }
+        const content = JSON.stringify({
+          title: 'LLM 桥接话题',
+          tags: ['llm-bridge', 'smoke', 'external-model'],
+          summary: '由外部 OpenAI 兼容模型生成的话题集索引。',
+        })
+        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
+        res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content } }] }))
+      })
+    })
+    await new Promise((resolveListen) => llmServer.listen(0, '127.0.0.1', resolveListen))
+    const llmPort = llmServer.address().port
+    try {
+      const llmSetResp = await fetch(`http://127.0.0.1:${uiRes.port}/supermemory/api/settings/update`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-sm-key': token },
+        body: JSON.stringify({ llm: { enabled: true, baseUrl: `http://127.0.0.1:${llmPort}/v1`, model: 'smoke-llm', apiKey: 'smoke-secret' } }),
+      })
+      assert.equal(llmSetResp.status, 200)
+      const llmSetJson = await llmSetResp.json()
+      assert.equal(llmSetJson.ok, true)
+      assert.equal(llmSetJson.settings.llm.enabled, true)
+      assert.equal(llmSetJson.settings.llm.model, 'smoke-llm')
+      assert.equal(llmSetJson.settings.llm.hasApiKey, true)
+
+      const llmTs = await mcp.callTool('memory_new_topicset', { title: 'LLM 桥接话题', workspace: wsLlm })
+      assert.equal(llmTs.status, 'created')
+      const llmTsList = await mcp.callTool('memory_topicsets', { action: 'list', workspace: wsLlm })
+      assert.equal(llmTsList.items.length, 1)
+      assert.ok(llmTsList.items[0].tags.includes('llm-bridge'), 'LLM-generated tags must be persisted')
+      assert.match(llmTsList.items[0].summary, /OpenAI 兼容模型/, 'LLM-generated summary must be persisted')
+      assert.ok(llmRequests >= 1, 'saving llm settings must make the bridge live immediately')
+      assert.equal(llmAuth, 'Bearer smoke-secret', 'configured API key must be sent as a bearer token')
+      assert.equal(llmBody?.model, 'smoke-llm')
+
+      const llmStatus = await mcp.callTool('memory_status', { workspace: wsLlm })
+      assert.equal(llmStatus.llm.enabled, true)
+      assert.equal(llmStatus.llm.configured, true)
+
+      const llmOffResp = await fetch(`http://127.0.0.1:${uiRes.port}/supermemory/api/settings/update`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-sm-key': token },
+        body: JSON.stringify({ llm: { enabled: false, clearApiKey: true } }),
+      })
+      const llmOffJson = await llmOffResp.json()
+      assert.equal(llmOffJson.settings.llm.enabled, false)
+      assert.equal(llmOffJson.settings.llm.hasApiKey, false, 'clearApiKey must remove the stored key')
+    } finally {
+      await new Promise((resolveClose) => llmServer.close(resolveClose))
+    }
+    console.log('[15/17] external LLM bridge (live settings, OpenAI-compatible call, key clearing) OK')
 
     // 15. Verify store.json persisted + clean daemon shutdown
     const storeFile = join(dataDir, 'store.json')
@@ -760,7 +842,7 @@ async function main() {
     await shutdownDataDirDaemon(dataDir)
     assert.equal(existsSync(join(dataDir, 'daemon.json')), false, 'daemon.json should be cleaned on shutdown')
     assert.equal(existsSync(join(dataDir, 'daemon.lock')), false, 'daemon.lock should be cleaned on shutdown')
-    console.log('[15/16] FileStore persistence & clean daemon shutdown OK')
+    console.log('[16/17] FileStore persistence & clean daemon shutdown OK')
 
     // 16. DSH <-> WorkBuddy store sync script (dry-run no-write + --apply + workspace filter + idempotency)
     const syncedDst = join(tmp, 'synced-store.json')
@@ -790,8 +872,8 @@ async function main() {
     )
     assert.equal(replaySync.status, 0)
     assert.match(replaySync.stdout, /新增 0 条/)
-    console.log('[16/16] DSH <-> WorkBuddy store sync (dry-run / apply / idempotent) OK')
-    console.log('WORKBUDDY SMOKE OK (16/16 checks passed)')
+    console.log('[17/17] DSH <-> WorkBuddy store sync (dry-run / apply / idempotent) OK')
+    console.log('WORKBUDDY SMOKE OK (17/17 checks passed)')
   } finally {
     await mcp.close()
     await shutdownDataDirDaemon(guardDataDir)

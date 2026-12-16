@@ -213,14 +213,14 @@ node scripts/install-into-dsh.mjs
 ```bash
 pnpm install                  # 仅构建期需要依赖
 pnpm build:workbuddy          # 构建并组装 dist/workbuddy-plugin/
-pnpm smoke:workbuddy          # （可选）跑 16 项端到端冒烟验证
+pnpm smoke:workbuddy          # （可选）跑 17 项端到端冒烟验证
 pnpm install:workbuddy        # 自动备份配置、停止旧 Daemon 并安装到 ~/.workbuddy/plugins/cache/local-supermemory/
 ```
 
 安装完成后，**完全退出并重启 WorkBuddy 桌面端**，新建一个对话即可生效：
 - 输入 `/memory-ui` 自动在浏览器打开 SuperMemory 本地 Web 管理台（支持话题集、分支会话详情与 `.jsonl` 原文、记忆、固化能力、设置等）；
-- 输入 `/memory-status` 查看状态与记忆统计（全部 10 条快捷指令：`/memory-ui` · `/memory-status` · `/memory-switch` · `/memory-doctor` · `/memory-merge` · `/memory-organize` · `/memory-reqs` · `/memory-wrap` · `/memory-export` · `/memory-tools`，安装于 `~/.workbuddy/commands/`）；
-- 每轮对话自动触发 `UserPromptSubmit` 首轮召回与 `PostToolUse` 过程内再召回，`Stop` 后台增量抽取事实与需求。
+- 输入 `/memory-status` 查看状态与记忆统计（全部 14 条快捷指令：`/memory-ui` · `/memory-status` · `/memory-topicsets` · `/memory-switch` · `/memory-new` · `/memory-doctor` · `/memory-merge` · `/memory-organize` · `/memory-reqs` · `/memory-wrap` · `/memory-scan` · `/memory-export` · `/memory-tools` · `/memory-help`，安装于 `~/.workbuddy/commands/`）；
+- 每轮对话自动触发 `UserPromptSubmit` 首轮召回与 `PostToolUse` 过程内再召回，`Stop`/`SessionEnd`/`PreCompact` 后台增量抽取事实与需求；自动归集不会改变当前激活话题集（D2），激活只来自显式 `@话题集名`、`/memory-switch` 或 `memory_topicsets activate`；
 
 ### 可选配置（`~/.workbuddy/supermemory/config.json`）
 
@@ -238,6 +238,7 @@ pnpm install:workbuddy        # 自动备份配置、停止旧 Daemon 并安装�
 ```
 
 - `guard.hubReadonly`：默认 `false`；设为 `true` 时，主会话调用 `Write`/`Edit`/`Bash`/`sm_cap_run` 会被 `PreToolUse` 拦截并引导委派给内置 `sm-executor` 子代理，子代理与只读操作自动放行。
+- `llm`：可选外部轻量模型（OpenAI 兼容接口）。在 Web 管理台「设置」中启用并填写 Base URL / Model / API Key 后即时生效，不会因重启前保存而失效；共享核心用它做记忆集合归属、原子拆分、话题集索引生成与可选检索精排，未配置或调用失败时自动退回纯规则路径。也可直接写配置文件：`{ "llm": { "enabled": true, "baseUrl": "https://api.deepseek.com/v1", "model": "deepseek-chat", "apiKey": "..." } }`。
 - 存储路径覆写：可通过环境变量 `SUPERMEMORY_STORE_PATH` 或 `config.json` 的 `storePath` 指定自定义存储文件。
 
 ### DSH ↔ WorkBuddy 记忆库同步（默认只读预演）

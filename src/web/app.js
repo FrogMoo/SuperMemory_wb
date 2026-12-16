@@ -1318,7 +1318,7 @@ function renderSettings() {
           <div style="display:flex;flex-direction:column;gap:6px;margin-top:10px">
             <label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" name="repeatEnabled"${s.recall.repeatEnabled ? ' checked' : ''}> 启用过程内再召回（PostToolUse 报错/每 3 步补充注入）</label>
             <label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" name="capIndexEnabled"${s.recall.capabilityIndexEnabled ? ' checked' : ''}> 启用首轮固化能力索引卡注入</label>
-            <label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" name="routeEnabled"${s.route.enabled ? ' checked' : ''}> 启用话题集自动归集、复用与路由（D1–D7）</label>
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" name="routeEnabled"${s.route.enabled ? ' checked' : ''}> 启用话题集自动归集与匹配（D1–D7；不改变当前激活集）</label>
             <label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" name="routeHint"${s.route.hint ? ' checked' : ''}> 允许注入相关话题候选提示卡</label>
             <label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" name="maintEnabled"${s.maintenance.enabled ? ' checked' : ''}> 启用后台增量抽取事实、需求与重复任务信号（Stop Hook）</label>
           </div>
@@ -1367,6 +1367,7 @@ function renderSettings() {
             <div class="meta-cell">
               <label class="meta-k">API Key（${s.llm.hasApiKey ? '已配置，留空保持不变' : '未配置'}）</label>
               <input type="text" name="llmApiKey" value="" placeholder="${s.llm.hasApiKey ? '留空保留原密钥；输入新值覆盖' : '可选'}">
+              ${s.llm.hasApiKey ? `<label style="display:flex;align-items:center;gap:6px;cursor:pointer;margin-top:6px"><input type="checkbox" name="llmClearApiKey"> 清除已保存的 API Key</label>` : ''}
             </div>
           </div>
         </div>
@@ -1811,6 +1812,7 @@ document.addEventListener('submit', async (ev) => {
             baseUrl: val('llmBaseUrl'),
             model: val('llmModel'),
             ...(val('llmApiKey') ? { apiKey: val('llmApiKey') } : {}),
+            ...(fd.get('llmClearApiKey') === 'on' ? { clearApiKey: true } : {}),
           },
         },
       })

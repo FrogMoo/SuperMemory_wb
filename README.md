@@ -202,19 +202,21 @@ pnpm install:dsh        # 等价于 node scripts/install-into-dsh.mjs
 - **架构形态**：单主本地守护进程（Local Daemon，单端口同时承载 `/bridge/*` 与独立 Web 管理台 `/supermemory/*`）+ `.codebuddy-plugin/plugin.json` 内联 stdio `mcpServers` + fail-open Hook CLI（`lib/hook-cli.js`）+ 独立 19 表 zod v2 存储（默认 `~/.workbuddy/supermemory/store.json`，可通过 `SUPERMEMORY_STORE_PATH` 覆写）。
 - **核心能力清单**：
   - **17 个 MCP 工具**：`memory_remember` · `memory_recall` · `memory_history` · `memory_topicsets` · `memory_new_topicset` · `memory_scan` · `memory_export` · `memory_ui` · `memory_status` · `memory_doctor` · `memory_organize` · `memory_merge` · `memory_reqs` · `memory_wrap` · `memory_toolize` · `sm_cap_doc` · `sm_cap_run`；
-  - **7 个生命周期 Hooks**（`hooks/hooks.json`）：`SessionStart`（记忆约定）· `UserPromptSubmit`（R63 首轮召回 + D1–D7 话题集路由 + `[supermemory-相关分支会话]` + `[supermemory-相关能力]` 索引卡 + `/memory-ui` 回车自动弹浏览器）· `PostToolUse`（过程内再召回 + 去重 + 任务工具序列采样）· `PreToolUse`（可选中枢只读护栏，默认 `guard.hubReadonly=false`）· `SubagentStop`（子代理结果、交接摘要与 `.jsonl` 原文路径自动归档 + 话题集自动归集）· `Stop` / `SessionEnd`（增量 JSONL 后台事实/需求抽取 + 话题集自动新建/复用 + R50 重复任务信号与自动提案）；
-  - **10 个快捷指令**（安装到 `~/.workbuddy/commands/`，避免插件长前缀）：`/memory-ui` · `/memory-status` · `/memory-switch` · `/memory-doctor` · `/memory-merge` · `/memory-organize` · `/memory-reqs` · `/memory-wrap` · `/memory-export` · `/memory-tools`；
+  - **8 个生命周期 Hooks**（`hooks/hooks.json`）：`SessionStart`（记忆约定）· `UserPromptSubmit`（R63 首轮召回 + D1–D7 话题集规划 + `[supermemory-相关分支会话]` + `[supermemory-相关能力]` 索引卡 + `/memory-ui` 回车自动弹浏览器）· `PostToolUse`（过程内再召回 + 去重 + 任务工具序列采样）· `PreToolUse`（可选中枢只读护栏，默认 `guard.hubReadonly=false`）· `SubagentStop`（子代理结果、交接摘要与 `.jsonl` 原文路径自动归档 + 话题集自动归集）· `Stop` / `SessionEnd` / `PreCompact`（增量 JSONL 后台事实/需求抽取 + 话题集自动新建/复用 + R50 重复任务信号与自动提案）；
+  - **D2/D7 对齐**：自动归集/复用只写成员关系与派发归属，**永不改写 `routing.activeTopicSetId`**；自动新建的话题集不把用户原话写入 `summary`（配置外部模型时自动生成索引，否则保持空摘要）；
+  - **14 个快捷指令**（安装到 `~/.workbuddy/commands/`，避免插件长前缀）：`/memory-ui` · `/memory-status` · `/memory-topicsets` · `/memory-switch` · `/memory-new` · `/memory-doctor` · `/memory-merge` · `/memory-organize` · `/memory-reqs` · `/memory-wrap` · `/memory-scan` · `/memory-export` · `/memory-tools` · `/memory-help`；
   - **2 个原生子代理**（`agents/`）：`sm-executor`（执行）与 `sm-reviewer`（只读审阅/调研）；
-  - **统一能力知识面**：落盘 `<仓库>/.workbuddy/capabilities/<name>.md`，`sm_cap_run` 默认预演、写操作须显式 `confirm=true`。
+  - **统一能力知识面**：落盘 `<仓库>/.workbuddy/capabilities/<name>.md`，`sm_cap_run` 默认预演、写操作须显式 `confirm=true`；
+  - **可选外部轻量模型（OpenAI 兼容）**：Web 管理台「设置」保存后即时生效，接入共享核心的集合归属判定、原子记忆拆分、话题集索引生成与可选检索精排；未启用时所有路径退回纯规则启发式。
 
 ```bash
 pnpm build:workbuddy          # 构建并组装 dist/workbuddy-plugin/（零 node_modules）
-pnpm smoke:workbuddy          # 运行 16 项 WorkBuddy 端到端冒烟
+pnpm smoke:workbuddy          # 运行 17 项 WorkBuddy 端到端冒烟
 pnpm install:workbuddy        # 一键安装/升级到本机 WorkBuddy 桌面端（--uninstall 可卸载）
 pnpm sync:workbuddy-store     # DSH <-> WorkBuddy 记忆库同步预演（加 --apply 写入，--reverse 反向）
 ```
 
-详细安装、可选配置（`~/.workbuddy/supermemory/config.json`）与数据迁移说明见 [INSTALL.md](INSTALL.md)。
+详细安装、可选配置（`~/.workbuddy/supermemory/config.json`）与数据迁移说明见 [INSTALL.md](INSTALL.md)；与 DSH 版的全量功能核对矩阵及宿主差异说明见 [docs/workbuddy-dsh-parity.md](docs/workbuddy-dsh-parity.md)。
 
 ## 7. Git 同步流程概要
 

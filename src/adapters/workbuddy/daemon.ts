@@ -37,6 +37,7 @@ import {
   type WorkbuddyConfig,
 } from './config.ts'
 import { createWorkbuddyHookEngine, type WorkbuddyHookPayload } from './hooks.ts'
+import { createWorkbuddyLlmContext } from './llm.ts'
 import { createWorkbuddyToolRunner } from './tool-runner.ts'
 import { extractWorkbuddyUserText } from './transcript.ts'
 
@@ -180,8 +181,9 @@ export async function startWorkbuddyDaemon(
   const store = await openFileStore(config.storePath, logger)
   // Best-effort cleanup of expired auto-proposals on daemon boot (mirrors DSH).
   void expireProposals(store).catch(() => {})
-  const toolRunner = createWorkbuddyToolRunner(store, config, logger)
-  const hookEngine = createWorkbuddyHookEngine(store, config, logger)
+  const llmCtx = createWorkbuddyLlmContext(config)
+  const toolRunner = createWorkbuddyToolRunner(store, config, logger, llmCtx)
+  const hookEngine = createWorkbuddyHookEngine(store, config, logger, llmCtx)
   const token = randomUUID()
   const startedAt = Date.now()
   let lastActivityAt = startedAt
@@ -199,6 +201,7 @@ export async function startWorkbuddyDaemon(
       token: config.ui.token,
       collectionProfile: config.recall.profile,
       staticDir: resolveWorkbuddyWebDir(),
+      llmCtx,
       settings: {
         read: () => serializeWorkbuddySettings(config),
         update: (body) => updateWorkbuddySettings(config, body),

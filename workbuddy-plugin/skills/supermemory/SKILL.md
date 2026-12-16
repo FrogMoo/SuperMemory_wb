@@ -32,5 +32,7 @@ description: SuperMemory 跨会话记忆、话题集、统一能力与子代理�
 - 若用户在 `~/.workbuddy/supermemory/config.json` 开启了 `guard.hubReadonly: true`，主会话的直接写操作会被 `PreToolUse` 拦截并引导委派给 `sm-executor`。
 
 ## 6. 话题集、状态、导出与管理台
-- 不要在普通对话中自行切换话题集；仅在用户显式 `@话题集名`、`/memory-switch` 或要求切换时调用 `memory_topicsets`；
-- 状态总览：`memory_status`（`/memory-status`）· 话题集体检：`memory_doctor`（`/memory-doctor`）· 合并治理：`memory_merge`（`/memory-merge`）· 梗概更新：`memory_wrap`（`/memory-wrap`）· 需求清单：`memory_reqs`（`/memory-reqs`）· 整理：`memory_organize`（`/memory-organize`）· 文件地图：`memory_scan` · 导出：`memory_export`（`/memory-export`）· 可视化管理台：`memory_ui`（`/memory-ui`）。
+- **D2 激活语义**：自动归集/复用只记录成员关系与派发归属，永不改变当前激活话题集（`routing.activeTopicSetId`）。激活只来自用户显式 `@话题集名`、`/memory-switch <名称>`、`memory_new_topicset`（新建并激活）或 `memory_topicsets activate`；`/memory-switch off` 取消激活。不要在普通对话中自行切换话题集；
+- **D7 索引卫生**：自动新建的话题集不会把用户原话写进摘要；启用外部轻量模型时由模型生成索引，未启用时标题之外的标签/摘要保持为空；
+- 状态总览：`memory_status`（`/memory-status`）· 列表：`memory_topicsets`（`/memory-topicsets`）· 新建：`memory_new_topicset`（`/memory-new`）· 体检：`memory_doctor`（`/memory-doctor`）· 合并治理：`memory_merge`（`/memory-merge`）· 梗概更新：`memory_wrap`（`/memory-wrap`，仅当前激活或显式指定话题集）· 需求清单：`memory_reqs`（`/memory-reqs`）· 整理：`memory_organize`（`/memory-organize`）· 文件地图：`memory_scan`（`/memory-scan`）· 导出：`memory_export`（`/memory-export`）· 可视化管理台：`memory_ui`（`/memory-ui`）· 命令帮助：`/memory-help`。
+- 可选外部轻量模型在 Web 管理台「设置」配置（OpenAI 兼容），保存即时生效；未配置时全部退回规则启发式，不影响离线可用性。
